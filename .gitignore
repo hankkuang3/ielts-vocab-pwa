@@ -2,3 +2,6 @@ raw/
 scripts/__pycache__/
 .DS_Store
 *.pyc
+
+dist/
+dist.zip
