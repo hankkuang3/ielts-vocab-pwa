@@ -461,6 +461,7 @@ main {
   padding-top: 14px;
   border-top: 1px dashed var(--line);
   animation: fadein 0.18s ease;
+  scroll-margin-top: 76px;
 }
 .fb-title {
   font-size: 16px;
@@ -543,6 +544,64 @@ main {
 }
 .next-wrap {
   margin-top: 16px;
+}
+.feedback-details {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fafaf9;
+}
+.feedback-details > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.feedback-details > summary::-webkit-details-marker {
+  display: none;
+}
+.feedback-details > summary::after {
+  content: "展开";
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.feedback-details[open] > summary::after {
+  content: "收起";
+}
+.feedback-details-body {
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--line);
+}
+.quiz-action-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  padding: 12px 0 calc(12px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(
+    to top,
+    rgba(247, 247, 245, 0.98) 55%,
+    rgba(247, 247, 245, 0)
+  );
+  pointer-events: none;
+}
+.quiz-action-inner {
+  max-width: 600px;
+  margin: 0 auto;
+  padding: 0 18px;
+  pointer-events: auto;
+}
+.quiz-bottom-spacer {
+  height: calc(76px + env(safe-area-inset-bottom, 0px));
 }
 
 /* ---------- result ---------- */

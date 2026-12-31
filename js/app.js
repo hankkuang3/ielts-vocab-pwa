@@ -1442,25 +1442,25 @@
       .join("");
 
     var fbHtml = "";
+    var actionHtml = "";
     if (answered) {
       var isCorrect = selectedIdx === q.correctIndex;
       var isUnknown = selectedIdx < 0;
-      var detailHtml = "";
+      var summaryHtml =
+        correctAnswerHtml(q) +
+        (isCorrect || isUnknown ? "" : wrongPickHtml(q, selectedIdx));
+      var detailsLabel = "";
+      var detailsHtml = "";
       if (q.type === "syn") {
-        detailHtml =
-          correctAnswerHtml(q) +
-          (isCorrect
-            ? ""
-            : (isUnknown ? "" : wrongPickHtml(q, selectedIdx)) +
-              optionGlossHtml(q, selectedIdx)) +
-          synPairHtml(q);
+        detailsLabel = "详解：近义词对照" + (isCorrect ? "" : " · 其他选项释义");
+        detailsHtml =
+          (isCorrect ? "" : optionGlossHtml(q, selectedIdx)) + synPairHtml(q);
       } else {
-        detailHtml =
-          (isCorrect
-            ? ""
-            : correctAnswerHtml(q) +
-              (isUnknown ? "" : wrongPickHtml(q, selectedIdx)) +
-              optionGlossHtml(q, selectedIdx)) +
+        detailsLabel = isCorrect
+          ? "详解：完整词条（音标 / 例句 / 搭配 / 记忆）"
+          : "详解：其他选项释义 · 完整词条";
+        detailsHtml =
+          (isCorrect ? "" : optionGlossHtml(q, selectedIdx)) +
           entryDetailHtml(q.word, { compact: true });
       }
       fbHtml =
@@ -1470,8 +1470,19 @@
         '">' +
         (isCorrect ? "✓ 答对了" : isUnknown ? "未掌握，看看正确答案" : "✗ 答错了，看看正确答案") +
         "</div>" +
-        detailHtml +
-        '<div class="next-wrap"><button class="btn btn-primary" id="nextBtn">' +
+        summaryHtml +
+        (detailsHtml
+          ? '<details class="feedback-details"><summary>' +
+            esc(detailsLabel) +
+            '</summary><div class="feedback-details-body">' +
+            detailsHtml +
+            "</div></details>"
+          : "") +
+        "</div>";
+      actionHtml =
+        '<div class="quiz-bottom-spacer" aria-hidden="true"></div>' +
+        '<div class="quiz-action-bar" id="quizActionBar"><div class="quiz-action-inner">' +
+        '<button class="btn btn-primary" id="nextBtn">' +
         (round.idx < n - 1 ? "下一题" : "查看成绩") +
         "</button></div></div>";
     }
@@ -1495,7 +1506,8 @@
         ? ""
         : '<button class="btn btn-ghost unknown-btn" id="unknownBtn">不认识，直接看答案</button>') +
       fbHtml +
-      "</div>";
+      "</div>" +
+      actionHtml;
 
     bindSpeak();
     view.querySelectorAll(".option").forEach(function (btn) {
@@ -1510,6 +1522,19 @@
       };
     var nextBtn = $("#nextBtn");
     if (nextBtn) nextBtn.onclick = nextQuestion;
+    if (answered) {
+      setTimeout(function () {
+        var fb = document.getElementById("fb");
+        if (!fb || !fb.scrollIntoView) return;
+        var reduce =
+          window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        try {
+          fb.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+        } catch (e) {
+          fb.scrollIntoView();
+        }
+      }, 40);
+    }
   }
 
   function wrongCardHtml(id, index) {
