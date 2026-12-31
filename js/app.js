@@ -7,8 +7,12 @@
     BY_ID[w.id] = w;
   });
 
-  var STORE_KEY = "ielts_vocab_v1";
+  var STORE_KEY = "ielts_vocab_v2";
+  var LEGACY_STORE_KEY = "ielts_vocab_v1";
   var DAY = 24 * 60 * 60 * 1000;
+  var SRS_INTERVALS = [1, 3, 7, 14, 30]; // 天
+  var MASTER_LEVEL = 3; // 间隔达到 14 天视为已掌握
+  var ROUND_SIZES = [10, 20, 40];
   var TYPE_META = {
     e2c: { name: "英 → 中", full: "看词选义", ratio: 0.4 },
     c2e: { name: "中 → 英", full: "看义选词", ratio: 0.25 },
@@ -216,26 +220,69 @@
 
   /* ---------------- storage ---------------- */
   function defaultStore() {
-    return { rounds: [], wrongBook: {}, seen: {} };
+    return {
+      rounds: [],
+      wrongBook: {},
+      seen: {},
+      srs: {},
+      progress: null,
+      settings: { roundSize: 20 },
+    };
+  }
+  function normalizeStore(d) {
+    d = d && typeof d === "object" ? d : {};
+    var out = defaultStore();
+    out.rounds = Array.isArray(d.rounds) ? d.rounds : [];
+    out.wrongBook = d.wrongBook && typeof d.wrongBook === "object" ? d.wrongBook : {};
+    out.seen = d.seen && typeof d.seen === "object" ? d.seen : {};
+    out.srs = d.srs && typeof d.srs === "object" ? d.srs : {};
+    out.progress =
+      d.progress &&
+      typeof d.progress === "object" &&
+      d.progress.round &&
+      Array.isArray(d.progress.round.questions) &&
+      d.progress.round.questions.length
+        ? d.progress
+        : null;
+    var rs = d.settings && +d.settings.roundSize;
+    out.settings = { roundSize: ROUND_SIZES.indexOf(rs) !== -1 ? rs : 20 };
+    return out;
+  }
+  function migrateLegacy(d) {
+    var out = normalizeStore(d);
+    var now = Date.now();
+    Object.keys(out.wrongBook).forEach(function (id) {
+      if (!BY_ID[id] || out.srs[id]) return;
+      var info = out.wrongBook[id] || {};
+      out.srs[id] = {
+        level: info.mastered ? MASTER_LEVEL : 0,
+        due: info.mastered ? now + 7 * DAY : info.nextTs || now,
+        last: info.lastTs || 0,
+        lapses: info.n || 0,
+        reps: info.right || 0,
+      };
+    });
+    return out;
   }
   function loadStore() {
     try {
       var raw = localStorage.getItem(STORE_KEY);
-      if (!raw) return defaultStore();
-      var d = JSON.parse(raw);
-      return {
-        rounds: Array.isArray(d.rounds) ? d.rounds : [],
-        wrongBook: d.wrongBook && typeof d.wrongBook === "object" ? d.wrongBook : {},
-        seen: d.seen && typeof d.seen === "object" ? d.seen : {},
-      };
-    } catch (e) {
-      return defaultStore();
-    }
+      if (raw) return normalizeStore(JSON.parse(raw));
+      var legacy = localStorage.getItem(LEGACY_STORE_KEY);
+      if (legacy) return migrateLegacy(JSON.parse(legacy));
+    } catch (e) {}
+    return defaultStore();
   }
   function saveStore() {
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify(store));
     } catch (e) {}
+  }
+  function isMastered(id) {
+    var rec = store.srs[id];
+    if (rec) return rec.level >= MASTER_LEVEL;
+    var wb = store.wrongBook[id];
+    return !!(wb && wb.mastered);
   }
   function wrongEntries() {
     var out = [];
@@ -246,68 +293,161 @@
   }
   function wrongTodoCount() {
     return wrongEntries().filter(function (x) {
-      return !x.info.mastered;
+      return !isMastered(x.word.id);
     }).length;
   }
   function recordAnswer(word, isCorrect) {
     var now = Date.now();
     store.seen[word.id] = now;
-    var rec = store.wrongBook[word.id];
+    var rec = store.srs[word.id];
+    if (!rec) rec = { level: -1, due: 0, last: 0, lapses: 0, reps: 0 };
     if (!isCorrect) {
+      rec.level = -1;
+      rec.lapses = (rec.lapses || 0) + 1;
+      rec.reps = 0;
+      rec.last = now;
+      rec.due = now + 10 * 60 * 1000;
+      store.srs[word.id] = rec;
+      var wb = store.wrongBook[word.id];
       store.wrongBook[word.id] = {
-        n: ((rec && rec.n) || 0) + 1,
+        n: ((wb && wb.n) || 0) + 1,
         right: 0,
         mastered: false,
         lastTs: now,
-        nextTs: now + 1 * DAY,
+        nextTs: rec.due,
       };
-    } else if (rec && !rec.mastered) {
-      rec.right = (rec.right || 0) + 1;
-      rec.lastTs = now;
-      if (rec.right >= 2) {
-        rec.mastered = true;
-        rec.nextTs = now + 7 * DAY;
-      } else {
-        rec.nextTs = now + 3 * DAY;
+    } else {
+      rec.level = Math.min(rec.level >= 0 ? rec.level + 1 : 0, SRS_INTERVALS.length - 1);
+      rec.reps = (rec.reps || 0) + 1;
+      rec.last = now;
+      rec.due = now + SRS_INTERVALS[rec.level] * DAY;
+      store.srs[word.id] = rec;
+      var wb2 = store.wrongBook[word.id];
+      if (wb2 && !wb2.mastered) {
+        wb2.right = (wb2.right || 0) + 1;
+        wb2.lastTs = now;
+        wb2.nextTs = rec.due;
+        if (rec.level >= MASTER_LEVEL) wb2.mastered = true;
       }
     }
     saveStore();
   }
-  function getDueWrongWords(limit) {
+  function dueWords(limit) {
     var now = Date.now();
-    return wrongEntries()
-      .filter(function (x) {
-        return !x.info.mastered && (x.info.nextTs || 0) <= now;
-      })
-      .sort(function (a, b) {
-        return (b.info.n || 0) - (a.info.n || 0);
-      })
-      .map(function (x) {
-        return x.word;
-      })
-      .slice(0, limit);
+    var out = [];
+    Object.keys(store.srs).forEach(function (id) {
+      var w = BY_ID[id];
+      var rec = store.srs[id];
+      if (w && rec && (rec.due || 0) <= now) out.push({ word: w, rec: rec });
+    });
+    out.sort(function (a, b) {
+      var aw = store.wrongBook[a.word.id] && !isMastered(a.word.id) ? 1 : 0;
+      var bw = store.wrongBook[b.word.id] && !isMastered(b.word.id) ? 1 : 0;
+      if (aw !== bw) return bw - aw;
+      return (a.rec.due || 0) - (b.rec.due || 0);
+    });
+    var words = out.map(function (x) {
+      return x.word;
+    });
+    return limit ? words.slice(0, limit) : words;
+  }
+  function dueCount() {
+    return dueWords().length;
+  }
+  function isNewWord(w) {
+    return !store.seen[w.id];
+  }
+  function newWordCount() {
+    return WORDS.filter(isNewWord).length;
+  }
+  function dayKey(ts) {
+    var d = new Date(ts);
+    var p = function (n) {
+      return (n < 10 ? "0" : "") + n;
+    };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+  }
+  function studyStreak() {
+    var days = {};
+    store.rounds.forEach(function (r) {
+      if (r && r.ts) days[dayKey(r.ts)] = true;
+    });
+    var d = new Date();
+    if (!days[dayKey(d.getTime())]) {
+      d.setDate(d.getDate() - 1);
+      if (!days[dayKey(d.getTime())]) return 0;
+    }
+    var count = 0;
+    while (days[dayKey(d.getTime())]) {
+      count += 1;
+      d.setDate(d.getDate() - 1);
+    }
+    return count;
+  }
+  function fmtDue(ts) {
+    if (!ts) return "待安排";
+    if (ts <= Date.now()) return "已到期";
+    var now = new Date();
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var dd = new Date(ts);
+    var dueDay = new Date(dd.getFullYear(), dd.getMonth(), dd.getDate()).getTime();
+    var diff = Math.round((dueDay - today) / DAY);
+    if (diff <= 0) return "今天";
+    if (diff === 1) return "明天";
+    return diff + " 天后";
   }
 
-  /* ---------------- band & difficulty ---------------- */
+  /* ---------------- mastery & difficulty ---------------- */
   function bandFor(rate) {
-    if (rate >= 0.95) return { range: "8.0–8.5", label: "词汇储备很扎实，可冲击高分" };
-    if (rate >= 0.85) return { range: "7.5–8.0", label: "高频词掌握良好，保持住" };
-    if (rate >= 0.75) return { range: "7.0–7.5", label: "核心词基本过关，继续补盲区" };
-    if (rate >= 0.6) return { range: "6.5–7.0", label: "基础不错，难词还需巩固" };
-    if (rate >= 0.45) return { range: "6.0–6.5", label: "达到常见申请线，继续积累" };
-    return { range: "5.0–6.0", label: "高频词还需系统过一轮" };
+    if (rate >= 0.95) return { level: "优秀", label: "词汇掌握很扎实，继续保持" };
+    if (rate >= 0.85) return { level: "良好", label: "高频词掌握良好，保持住" };
+    if (rate >= 0.75) return { level: "中等偏上", label: "核心词基本过关，继续补盲区" };
+    if (rate >= 0.6) return { level: "中等", label: "基础不错，难词还需巩固" };
+    if (rate >= 0.45) return { level: "待提升", label: "常见词还需多复习巩固" };
+    return { level: "需巩固", label: "高频词还需系统过一轮" };
   }
-  function pickTierTargets() {
+  function roundLevel(r) {
+    if (r && r.level) return r.level;
+    var b = r && r.band ? String(r.band) : "";
+    if (b && !/^[0-9]/.test(b)) return b;
+    return bandFor((r && r.scoreRate) || 0).level;
+  }
+  function roundLevelLabel(r) {
+    if (r && r.levelLabel) return r.levelLabel;
+    if (r && r.bandLabel && !/^[0-9≥<]/.test(String(r.bandLabel))) return r.bandLabel;
+    return bandFor((r && r.scoreRate) || 0).label;
+  }
+  function pickTierTargets(n) {
+    n = n || 20;
     var recent = store.rounds.slice(-3);
-    if (!recent.length) return { 1: 8, 2: 8, 3: 4, hint: "首次测评，难度适中" };
-    var avg =
-      recent.reduce(function (s, r) {
-        return s + (r.scoreRate || 0);
-      }, 0) / recent.length;
-    if (avg >= 0.85) return { 1: 3, 2: 8, 3: 9, hint: "最近正确率较高，本轮难度上调" };
-    if (avg >= 0.65) return { 1: 6, 2: 9, 3: 5, hint: "最近表现稳定，难度适中" };
-    if (avg >= 0.5) return { 1: 8, 2: 8, 3: 4, hint: "难度适中，先打牢高频词" };
-    return { 1: 11, 2: 6, 3: 3, hint: "最近偏吃力，本轮以基础高频词为主" };
+    var ratios;
+    var hint;
+    if (!recent.length) {
+      ratios = [0.4, 0.4, 0.2];
+      hint = "首次测评，难度适中";
+    } else {
+      var avg =
+        recent.reduce(function (s, r) {
+          return s + (r.scoreRate || 0);
+        }, 0) / recent.length;
+      if (avg >= 0.85) {
+        ratios = [0.15, 0.4, 0.45];
+        hint = "最近正确率较高，本轮难度上调";
+      } else if (avg >= 0.65) {
+        ratios = [0.3, 0.45, 0.25];
+        hint = "最近表现稳定，难度适中";
+      } else if (avg >= 0.5) {
+        ratios = [0.4, 0.4, 0.2];
+        hint = "难度适中，先打牢高频词";
+      } else {
+        ratios = [0.55, 0.3, 0.15];
+        hint = "最近偏吃力，本轮以基础高频词为主";
+      }
+    }
+    var t1 = Math.round(n * ratios[0]);
+    var t2 = Math.round(n * ratios[1]);
+    var t3 = Math.max(0, n - t1 - t2);
+    return { 1: t1, 2: t2, 3: t3, hint: hint };
   }
 
   /* ---------------- question building ---------------- */
@@ -484,64 +624,113 @@
       .filter(Boolean);
   }
 
-  function pickWords(mode) {
+  function currentRoundSize() {
+    return (store.settings && store.settings.roundSize) || 20;
+  }
+  function pickWords(mode, size) {
+    size = size || 20;
+    if (mode === "review") {
+      return shuffle(dueWords(size));
+    }
     if (mode === "wrong") {
       var list = wrongEntries()
         .filter(function (x) {
-          return !x.info.mastered;
+          return !isMastered(x.word.id);
         })
         .sort(function (a, b) {
+          var ad = (store.srs[a.word.id] && store.srs[a.word.id].due) || 0;
+          var bd = (store.srs[b.word.id] && store.srs[b.word.id].due) || 0;
+          if (ad !== bd) return ad - bd;
           return (b.info.n || 0) - (a.info.n || 0);
         })
         .map(function (x) {
           return x.word;
         })
-        .slice(0, 20);
+        .slice(0, size);
       return shuffle(list);
     }
-    var targets = pickTierTargets();
+    var targets = pickTierTargets(size);
     var selected = [];
     var ids = {};
-    getDueWrongWords(5).forEach(function (w) {
+    // 到期复习词优先，最多占本轮 40%
+    dueWords(Math.min(size, Math.max(1, Math.ceil(size * 0.4)))).forEach(function (w) {
       if (!ids[w.id]) {
         ids[w.id] = true;
         selected.push(w);
       }
     });
     var now = Date.now();
-    TYPE_ORDER; // tiers 1..3
+    var recentCut = now - 12 * 60 * 60 * 1000;
     [1, 2, 3].forEach(function (tier) {
       var have = selected.filter(function (w) {
         return w.diff === tier;
       }).length;
-      var need = Math.max(0, targets[tier] - have);
-      if (!need) return;
-      var pool = WORDS.filter(function (w) {
-        if (ids[w.id] || w.diff !== tier) return false;
-        var last = store.seen[w.id] || 0;
-        return now - last > 12 * 60 * 60 * 1000;
-      });
+      var need = Math.min(Math.max(0, targets[tier] - have), size - selected.length);
+      if (need <= 0) return;
+      var unseen = shuffle(
+        WORDS.filter(function (w) {
+          return !ids[w.id] && w.diff === tier && !store.seen[w.id];
+        })
+      );
+      var rested = shuffle(
+        WORDS.filter(function (w) {
+          return (
+            !ids[w.id] &&
+            w.diff === tier &&
+            store.seen[w.id] &&
+            (store.seen[w.id] || 0) <= recentCut
+          );
+        })
+      );
+      var pool = unseen.concat(rested);
       if (pool.length < need) {
-        pool = WORDS.filter(function (w) {
-          return !ids[w.id] && w.diff === tier;
+        var inPool = {};
+        pool.forEach(function (w) {
+          inPool[w.id] = true;
         });
+        pool = pool.concat(
+          shuffle(
+            WORDS.filter(function (w) {
+              return !ids[w.id] && !inPool[w.id] && w.diff === tier;
+            })
+          )
+        );
       }
-      shuffle(pool)
-        .slice(0, need)
-        .forEach(function (w) {
+      pool.slice(0, need).forEach(function (w) {
+        if (!ids[w.id]) {
           ids[w.id] = true;
           selected.push(w);
-        });
+        }
+      });
     });
-    return shuffle(selected).slice(0, 20);
+    if (selected.length < size) {
+      var rest = shuffle(
+        WORDS.filter(function (w) {
+          return !ids[w.id];
+        })
+      );
+      rest.slice(0, size - selected.length).forEach(function (w) {
+        ids[w.id] = true;
+        selected.push(w);
+      });
+    }
+    return shuffle(selected).slice(0, size);
   }
 
-  function startRound(mode) {
-    var words = pickWords(mode);
-    if (!words.length) {
-      toast("错词本是空的，先做一轮 20 题吧");
-      return;
+  function saveProgress() {
+    if (!round) {
+      store.progress = null;
+    } else {
+      store.progress = {
+        round: round,
+        answered: answered,
+        selectedIdx: selectedIdx,
+        savedAt: Date.now(),
+      };
     }
+    saveStore();
+  }
+  function beginRound(mode, words) {
     var types = typePlan(words.length);
     var questions = assignQuestions(words, types);
     round = {
@@ -556,7 +745,32 @@
     answered = false;
     selectedIdx = -1;
     screen = "quiz";
+    saveProgress();
     render();
+  }
+  function resumeRound() {
+    var p = store.progress;
+    if (!p || !p.round || !Array.isArray(p.round.questions) || !p.round.questions.length) {
+      toast("没有可继续的练习");
+      return;
+    }
+    round = p.round;
+    answered = !!p.answered;
+    selectedIdx = typeof p.selectedIdx === "number" ? p.selectedIdx : -1;
+    screen = "quiz";
+    render();
+  }
+  function startRound(mode) {
+    if (store.progress && !confirm("开始新一轮会覆盖上次未完成的练习，确定吗？")) return;
+    var size = currentRoundSize();
+    var words = pickWords(mode, size);
+    if (!words.length) {
+      if (mode === "wrong") toast("错词本是空的，先做一轮吧");
+      else if (mode === "review") toast("今天没有到期需要复习的词");
+      else toast("暂时没有可练习的词");
+      return;
+    }
+    beginRound(mode, words);
   }
 
   /* ---------------- quiz flow ---------------- */
@@ -566,13 +780,20 @@
   function chooseOption(i) {
     if (answered || !round) return;
     var q = currentQ();
-    if (i < 0 || i >= q.options.length) return;
+    if (i !== -1 && (i < 0 || i >= q.options.length)) return;
     answered = true;
     selectedIdx = i;
     var isCorrect = i === q.correctIndex;
-    round.answers.push({ type: q.type, wordId: q.word.id, diff: q.word.diff, correct: isCorrect });
+    round.answers.push({
+      type: q.type,
+      wordId: q.word.id,
+      diff: q.word.diff,
+      correct: isCorrect,
+      unknown: i === -1,
+    });
     if (!isCorrect) round.wrongIds.push(q.word.id);
     recordAnswer(q.word, isCorrect);
+    saveProgress();
     renderQuiz();
   }
   function nextQuestion() {
@@ -581,6 +802,7 @@
       round.idx += 1;
       answered = false;
       selectedIdx = -1;
+      saveProgress();
       render();
     } else {
       finishRound();
@@ -611,14 +833,18 @@
       total: round.answers.length,
       correct: correct,
       scoreRate: scoreRate,
-      band: band.range,
-      bandLabel: band.label,
+      level: band.level,
+      levelLabel: band.label,
       timeSec: timeSec,
       byType: byType,
       wrongIds: round.wrongIds.slice(),
     };
     store.rounds.push(lastResult);
     if (store.rounds.length > 100) store.rounds = store.rounds.slice(-100);
+    round = null;
+    answered = false;
+    selectedIdx = -1;
+    store.progress = null;
     saveStore();
     screen = "result";
     render();
@@ -640,7 +866,12 @@
     var rounds = store.rounds;
     var last = rounds.length ? rounds[rounds.length - 1] : null;
     var todo = wrongTodoCount();
-    var targets = pickTierTargets();
+    var size = currentRoundSize();
+    var targets = pickTierTargets(size);
+    var due = dueCount();
+    var streak = studyStreak();
+    var fresh = newWordCount();
+    var progress = store.progress;
     var recentHtml = "";
     if (rounds.length) {
       recentHtml =
@@ -658,36 +889,72 @@
               r.total +
               '</div><div class="recent-meta">' +
               fmtDate(r.ts) +
-              (r.mode === "wrong" ? " · 错词专练" : "") +
+              (r.mode === "wrong" ? " · 错词专练" : r.mode === "review" ? " · 今日复习" : "") +
               "</div></div><span class=\"band-chip\">" +
-              esc(r.band) +
+              esc(roundLevel(r)) +
               "</span></div>"
             );
           })
           .join("") +
         "</div>";
     }
+    var roundSelector =
+      '<div class="round-size-row"><span class="round-size-label">每轮题量</span><div class="seg" id="sizeSeg">' +
+      ROUND_SIZES.map(function (s) {
+        return (
+          '<button class="seg-btn' +
+          (s === size ? " active" : "") +
+          '" data-size="' +
+          s +
+          '">' +
+          s +
+          " 题</button>"
+        );
+      }).join("") +
+      "</div></div>";
+    var resumeHtml =
+      progress && progress.round
+        ? '<button class="btn btn-secondary" id="resumeBtn">继续上次练习（已答 ' +
+          (progress.round.answers ? progress.round.answers.length : 0) +
+          " / " +
+          progress.round.questions.length +
+          "）</button>"
+        : "";
     view.innerHTML =
-      '<h1 class="home-title">雅思高频词 · 20 题一轮</h1>' +
-      '<p class="home-sub">4 种题型混合练习，答完立刻看到水平区间和错词表。</p>' +
+      '<h1 class="home-title">雅思高频词 · 每日词汇训练</h1>' +
+      '<p class="home-sub">间隔复习 + 4 种题型混合练习，答完即看解析与掌握度。</p>' +
       '<div class="stat-grid">' +
+      '<div class="stat-card"><div class="stat-num">' +
+      due +
+      '</div><div class="stat-label">今日待复习</div></div>' +
+      '<div class="stat-card"><div class="stat-num">' +
+      fresh +
+      '</div><div class="stat-label">未学新词</div></div>' +
+      '<div class="stat-card"><div class="stat-num">' +
+      streak +
+      ' 天</div><div class="stat-label">连续学习</div></div>' +
+      '<div class="stat-card"><div class="stat-num">' +
+      todo +
+      '</div><div class="stat-label">待巩固错词</div></div>' +
+      '<div class="stat-card"><div class="stat-num">' +
+      (last ? esc(roundLevel(last)) : "—") +
+      '</div><div class="stat-label">最近掌握度</div></div>' +
       '<div class="stat-card"><div class="stat-num">' +
       rounds.length +
       '</div><div class="stat-label">已完成轮次</div></div>' +
-      '<div class="stat-card"><div class="stat-num">' +
-      (last ? esc(last.band) : "—") +
-      '</div><div class="stat-label">最近估分</div></div>' +
-      '<div class="stat-card"><div class="stat-num">' +
-      todo +
-      '</div><div class="stat-label">错词待巩固</div></div>' +
       "</div>" +
+      roundSelector +
       '<div class="btn-stack">' +
-      '<button class="btn btn-primary" id="startBtn">开始 20 题</button>' +
+      resumeHtml +
+      '<button class="btn btn-primary" id="startBtn">开始 ' + size + " 题</button>" +
+      (due
+        ? '<button class="btn btn-secondary" id="reviewBtn">今日复习（到期 ' + due + " 词）</button>"
+        : "") +
       (todo
-        ? '<button class="btn btn-secondary" id="wrongDrillBtn">只练错词（' + Math.min(todo, 20) + " 词）</button>"
+        ? '<button class="btn btn-secondary" id="wrongDrillBtn">只练错词（' + Math.min(todo, size) + " 词）</button>"
         : "") +
       '<div class="btn-row">' +
-      '<button class="btn btn-secondary" id="wbBtn">错词本</button>' +
+      '<button class="btn btn-secondary" id="wbBtn">错词本' + (todo ? "（" + todo + "）" : "") + "</button>" +
       '<button class="btn btn-secondary" id="hisBtn">历史成绩</button>' +
       "</div></div>" +
       '<div class="note">' +
@@ -699,17 +966,40 @@
       targets[2] +
       " / 难词 " +
       targets[3] +
-      "）。<br>评分按难度加权，结果为词汇能力估计区间，非官方雅思成绩。" +
+      "）。普通轮次会优先安排到期复习词和未学新词。<br>掌握度按题目难度加权计算，仅反映本词库内的词汇识别水平，不代表雅思考试成绩。" +
       "</div>" +
+      '<div class="section-title">学习数据</div>' +
+      '<div class="btn-row">' +
+      '<button class="btn btn-secondary" id="exportBtn">导出备份</button>' +
+      '<button class="btn btn-secondary" id="importBtn">导入备份</button>' +
+      "</div>" +
+      '<input type="file" id="importFile" accept="application/json,.json" hidden />' +
+      '<div class="note" style="margin-top:8px">学习记录仅保存在本机浏览器，清缓存或换设备前建议先导出备份；新设备可通过导入恢复。</div>' +
       recentHtml;
     $("#startBtn").onclick = function () {
       startRound("normal");
     };
+    var resume = $("#resumeBtn");
+    if (resume) resume.onclick = resumeRound;
+    var review = $("#reviewBtn");
+    if (review)
+      review.onclick = function () {
+        startRound("review");
+      };
     var drill = $("#wrongDrillBtn");
     if (drill)
       drill.onclick = function () {
         startRound("wrong");
       };
+    view.querySelectorAll(".seg-btn").forEach(function (b) {
+      b.onclick = function () {
+        var s = parseInt(b.getAttribute("data-size"), 10);
+        if (ROUND_SIZES.indexOf(s) === -1) return;
+        store.settings.roundSize = s;
+        saveStore();
+        render();
+      };
+    });
     $("#wbBtn").onclick = function () {
       screen = "wrongbook";
       render();
@@ -718,6 +1008,76 @@
       screen = "history";
       render();
     };
+    $("#exportBtn").onclick = exportBackup;
+    var importBtn = $("#importBtn");
+    var importFile = $("#importFile");
+    importBtn.onclick = function () {
+      importFile.value = "";
+      importFile.click();
+    };
+    importFile.onchange = function () {
+      if (importFile.files && importFile.files[0]) importBackupFile(importFile.files[0]);
+    };
+  }
+
+  function exportBackup() {
+    var payload = {
+      app: "ielts-vocab-pwa",
+      schema: 2,
+      exportedAt: new Date().toISOString(),
+      data: store,
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var d = new Date();
+    var pad = function (n) {
+      return (n < 10 ? "0" : "") + n;
+    };
+    var name =
+      "ielts-vocab-backup-" +
+      d.getFullYear() +
+      "-" +
+      pad(d.getMonth() + 1) +
+      "-" +
+      pad(d.getDate()) +
+      ".json";
+    downloadBlob(blob, name, "备份已导出");
+  }
+  function importBackupFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var parsed = JSON.parse(String(reader.result || ""));
+        var data = parsed && parsed.data ? parsed.data : parsed;
+        if (
+          !data ||
+          typeof data !== "object" ||
+          !Array.isArray(data.rounds) ||
+          !data.wrongBook ||
+          typeof data.wrongBook !== "object" ||
+          !data.seen ||
+          typeof data.seen !== "object"
+        ) {
+          throw new Error("invalid");
+        }
+        if (!confirm("导入备份将覆盖当前学习记录（历史、错词本、复习进度），确定吗？")) return;
+        store = migrateLegacy(data);
+        round = null;
+        answered = false;
+        selectedIdx = -1;
+        lastResult = null;
+        saveStore();
+        screen = "home";
+        render();
+        toast("备份已导入");
+      } catch (e) {
+        toast("备份文件格式无效");
+      }
+    };
+    reader.onerror = function () {
+      toast("读取文件失败");
+    };
+    reader.readAsText(file);
   }
 
   function speakBtnHtml(text, accent, cls) {
@@ -1084,19 +1444,23 @@
     var fbHtml = "";
     if (answered) {
       var isCorrect = selectedIdx === q.correctIndex;
+      var isUnknown = selectedIdx < 0;
       var detailHtml = "";
       if (q.type === "syn") {
         detailHtml =
           correctAnswerHtml(q) +
-          (!isCorrect
-            ? wrongPickHtml(q, selectedIdx) + optionGlossHtml(q, selectedIdx)
-            : "") +
+          (isCorrect
+            ? ""
+            : (isUnknown ? "" : wrongPickHtml(q, selectedIdx)) +
+              optionGlossHtml(q, selectedIdx)) +
           synPairHtml(q);
       } else {
         detailHtml =
-          (!isCorrect
-            ? correctAnswerHtml(q) + wrongPickHtml(q, selectedIdx) + optionGlossHtml(q, selectedIdx)
-            : "") +
+          (isCorrect
+            ? ""
+            : correctAnswerHtml(q) +
+              (isUnknown ? "" : wrongPickHtml(q, selectedIdx)) +
+              optionGlossHtml(q, selectedIdx)) +
           entryDetailHtml(q.word, { compact: true });
       }
       fbHtml =
@@ -1104,7 +1468,7 @@
         '<div class="fb-title ' +
         (isCorrect ? "correct" : "wrong") +
         '">' +
-        (isCorrect ? "✓ 答对了" : "✗ 答错了，看看正确答案") +
+        (isCorrect ? "✓ 答对了" : isUnknown ? "未掌握，看看正确答案" : "✗ 答错了，看看正确答案") +
         "</div>" +
         detailHtml +
         '<div class="next-wrap"><button class="btn btn-primary" id="nextBtn">' +
@@ -1127,6 +1491,9 @@
       '<div class="options">' +
       optionsHtml +
       "</div>" +
+      (answered
+        ? ""
+        : '<button class="btn btn-ghost unknown-btn" id="unknownBtn">不认识，直接看答案</button>') +
       fbHtml +
       "</div>";
 
@@ -1136,6 +1503,11 @@
         chooseOption(parseInt(btn.getAttribute("data-i"), 10));
       };
     });
+    var unknownBtn = $("#unknownBtn");
+    if (unknownBtn)
+      unknownBtn.onclick = function () {
+        chooseOption(-1);
+      };
     var nextBtn = $("#nextBtn");
     if (nextBtn) nextBtn.onclick = nextQuestion;
   }
@@ -1252,7 +1624,7 @@
       html += "</article>";
     });
     html +=
-      '<div class="print-footer">结果按难度加权，为词汇能力估计区间，非官方雅思成绩 · 建议隔天用“错词专练”巩固</div></div>';
+      '<div class="print-footer">掌握度按题目难度加权，仅反映词汇识别水平，不代表雅思考试成绩 · 建议按到期时间用“今日复习”巩固</div></div>';
     area.innerHTML = html;
     document.body.classList.add("printing");
     var cleaned = false;
@@ -1271,15 +1643,17 @@
 
   function resultCopyText(r) {
     return (
-      "雅思高频词 20 题 · 成绩单\n正确率 " +
+      "雅思高频词 · 练习结果\n正确率 " +
       Math.round(r.scoreRate * 100) +
       "%（" +
       r.correct +
       "/" +
       r.total +
-      "）\n词汇水平估计：" +
-      r.band +
-      "\n用时 " +
+      "）\n词汇掌握度：" +
+      roundLevel(r) +
+      "（" +
+      roundLevelLabel(r) +
+      "）\n用时 " +
       fmtDuration(r.timeSec) +
       "\n错词 " +
       r.wrongIds.length +
@@ -1287,7 +1661,7 @@
       (r.wrongIds.length ? "：" + r.wrongIds.map(function (id) {
         return BY_ID[id] ? BY_ID[id].word : "";
       }).filter(Boolean).join("、") : "") +
-      "\n（词汇能力估计区间，非官方雅思成绩）"
+      "\n（掌握度仅反映本词库内的词汇识别水平，不代表雅思考试成绩）"
     );
   }
 
@@ -1339,13 +1713,13 @@
       '<div class="card">' +
       '<div class="result-hero">' +
       '<div class="result-eyebrow">' +
-      (r.mode === "wrong" ? "错词专练完成" : "本轮完成") +
+      (r.mode === "wrong" ? "错词专练完成" : r.mode === "review" ? "今日复习完成" : "本轮完成") +
       "</div>" +
       '<div class="band-big">' +
-      esc(r.band) +
+      esc(roundLevel(r)) +
       "</div>" +
-      '<div class="band-label">词汇水平估计 · ' +
-      esc(r.bandLabel) +
+      '<div class="band-label">词汇掌握度 · ' +
+      esc(roundLevelLabel(r)) +
       "</div>" +
       '<div class="result-stats">' +
       '<div class="result-stat"><div class="num">' +
@@ -1363,7 +1737,7 @@
       '<div class="breakdown">' +
       bdHtml +
       "</div></div>" +
-      '<div class="note">结果按题目难度加权后的正确率映射到分数区间，仅供参考，不代表官方雅思成绩。</div>' +
+      '<div class="note">加权正确率按题目难度计算；掌握度仅反映本词库内的词汇识别水平，不代表雅思考试成绩。</div>' +
       "</div>" +
       '<div class="btn-stack" style="margin-top:14px">' +
       (r.wrongIds.length
@@ -1387,7 +1761,7 @@
     if (pw)
       pw.onclick = function () {
         printWrongList(r.wrongIds, {
-          meta: "本轮 " + r.correct + "/" + r.total + " · 估分 " + r.band,
+          meta: "本轮 " + r.correct + "/" + r.total + " · 掌握度 " + roundLevel(r),
         });
       };
     var rw = $("#retryWrongBtn");
@@ -1399,20 +1773,7 @@
         var words = ids.map(function (id) {
           return BY_ID[id];
         });
-        var types = typePlan(words.length);
-        round = {
-          mode: "wrong",
-          questions: assignQuestions(words, types),
-          idx: 0,
-          answers: [],
-          wrongIds: [],
-          startTs: Date.now(),
-          endTs: 0,
-        };
-        answered = false;
-        selectedIdx = -1;
-        screen = "quiz";
-        render();
+        if (words.length) beginRound("wrong", words);
       };
     $("#againBtn").onclick = function () {
       startRound("normal");
@@ -1428,15 +1789,16 @@
 
   function renderWrongBook() {
     var list = wrongEntries().sort(function (a, b) {
-      if (!!a.info.mastered !== !!b.info.mastered) return a.info.mastered ? 1 : -1;
+      if (!!isMastered(a.word.id) !== !!isMastered(b.word.id)) return isMastered(a.word.id) ? 1 : -1;
       return (b.info.n || 0) - (a.info.n || 0);
     });
     var todo = list.filter(function (x) {
-      return !x.info.mastered;
+      return !isMastered(x.word.id);
     }).length;
+    var size = currentRoundSize();
     var html =
       '<h1 class="home-title" style="font-size:22px;margin-top:0">错词本</h1>' +
-      '<p class="home-sub">答错自动收录；专练答对 2 次后移入“已掌握”。</p>';
+      '<p class="home-sub">答错自动收录；系统按 1 / 3 / 7 / 14 天间隔安排复习，连续答对且间隔拉长后自动标记“已掌握”。</p>';
     if (!list.length) {
       html += '<div class="empty">还没有错词，去做一轮试试吧。</div>';
       view.innerHTML = html;
@@ -1445,7 +1807,7 @@
     html +=
       '<div class="btn-stack" style="margin-bottom:16px">' +
       (todo
-        ? '<button class="btn btn-primary" id="wbDrill">只练待巩固错词（' + Math.min(todo, 20) + " 词）</button>"
+        ? '<button class="btn btn-primary" id="wbDrill">只练待巩固错词（' + Math.min(todo, size) + " 词）</button>"
         : "") +
       '<button class="btn btn-secondary" id="wbPdf">导出错词本 PDF</button>' +
       '<button class="btn btn-ghost" id="wbClear">清空错词本</button>' +
@@ -1453,9 +1815,17 @@
     list.forEach(function (x) {
       var w = x.word;
       var info = x.info;
-      var badge = info.mastered
+      var mastered = isMastered(w.id);
+      var srs = store.srs[w.id];
+      var badge = mastered
         ? '<span class="wb-badge mastered">已掌握</span>'
         : '<span class="wb-badge todo">错 ' + (info.n || 1) + " 次 · 待巩固</span>";
+      var nextHtml = mastered
+        ? ""
+        : '<div class="recent-meta" style="margin-top:4px">下次复习：' +
+          esc(fmtDue(srs ? srs.due : info.nextTs)) +
+          (srs && srs.level >= 0 ? " · 已连续答对 " + srs.reps + " 次" : "") +
+          "</div>";
       html +=
         '<div class="wb-item"><div class="wb-top"><span class="wb-word">' +
         esc(w.word) +
@@ -1465,6 +1835,7 @@
         '</div><div class="wb-cn">' +
         esc(w.cn) +
         "</div>" +
+        nextHtml +
         '<div class="detail-line"><span class="detail-label">例句</span><div class="ex-en">' +
         esc(w.ex_en) +
         '</div><div class="ex-cn">' +
@@ -1495,6 +1866,9 @@
       };
     $("#wbClear").onclick = function () {
       if (!confirm("确定清空错词本吗？历史成绩不受影响。")) return;
+      Object.keys(store.wrongBook).forEach(function (id) {
+        delete store.srs[id];
+      });
       store.wrongBook = {};
       saveStore();
       render();
@@ -1502,7 +1876,9 @@
     };
     view.querySelectorAll("[data-remove]").forEach(function (b) {
       b.onclick = function () {
-        delete store.wrongBook[b.getAttribute("data-remove")];
+        var id = b.getAttribute("data-remove");
+        delete store.wrongBook[id];
+        delete store.srs[id];
         saveStore();
         render();
       };
@@ -1513,7 +1889,7 @@
     var rounds = store.rounds.slice().reverse();
     var html =
       '<h1 class="home-title" style="font-size:22px;margin-top:0">历史成绩</h1>' +
-      '<p class="home-sub">最近 ' + rounds.length + " 轮的加权正确率与估分区间。</p>";
+      '<p class="home-sub">最近 ' + rounds.length + " 轮的加权正确率与词汇掌握度（不代表雅思考试成绩）。</p>";
     if (!rounds.length) {
       html += '<div class="empty">还没有记录。</div>';
       view.innerHTML = html;
@@ -1545,9 +1921,13 @@
         "/" +
         r.total +
         "</span>" +
-        (r.mode === "wrong" ? '<span class="pill">错词专练</span>' : "") +
+        (r.mode === "wrong"
+          ? '<span class="pill">错词专练</span>'
+          : r.mode === "review"
+          ? '<span class="pill">今日复习</span>'
+          : "") +
         '<span class="band-chip" style="margin-left:auto">' +
-        esc(r.band) +
+        esc(roundLevel(r)) +
         "</span></div>" +
         '<div class="recent-meta">' +
         fmtDate(r.ts) +
@@ -1623,7 +2003,7 @@
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#0f766e";
     ctx.font = "600 34px " + sans;
-    ctx.fillText("雅思高频词 · 20 题", W / 2, 214);
+    ctx.fillText("雅思高频词 · 词汇训练", W / 2, 214);
     ctx.fillStyle = "#a8a29e";
     ctx.font = "400 26px " + sans;
     ctx.fillText(fmtDate(r.ts), W / 2, 262);
@@ -1637,13 +2017,13 @@
 
     ctx.fillStyle = "#78716c";
     ctx.font = "400 30px " + sans;
-    ctx.fillText("词汇水平估计", W / 2, 410);
+    ctx.fillText("词汇掌握度", W / 2, 410);
     ctx.fillStyle = "#0f766e";
     ctx.font = "750 190px " + sans;
-    ctx.fillText(r.band, W / 2, 606);
+    ctx.fillText(roundLevel(r), W / 2, 606);
     ctx.fillStyle = "#57534e";
     ctx.font = "400 34px " + sans;
-    ctx.fillText(r.bandLabel, W / 2, 670);
+    ctx.fillText(roundLevelLabel(r), W / 2, 670);
 
     var stats = [
       { v: Math.round(r.scoreRate * 100) + "%", l: "加权正确率" },
@@ -1708,8 +2088,8 @@
     ctx.stroke();
     ctx.fillStyle = "#a8a29e";
     ctx.font = "400 25px " + sans;
-    ctx.fillText("结果按难度加权，为词汇能力估计区间", W / 2, H - 150);
-    ctx.fillText("非官方雅思成绩", W / 2, H - 110);
+    ctx.fillText("掌握度按题目难度加权，仅反映词汇识别水平", W / 2, H - 150);
+    ctx.fillText("不代表雅思考试成绩", W / 2, H - 110);
     return c;
   }
   var shareBusy = false;
@@ -1752,11 +2132,11 @@
                 return;
               }
               releaseShare(400);
-              downloadBlob(blob, fileName);
+              downloadBlob(blob, fileName, "成绩卡已保存");
             });
         } else {
           releaseShare(900);
-          downloadBlob(blob, fileName);
+          downloadBlob(blob, fileName, "成绩卡已保存");
         }
       }, "image/png");
     } catch (e) {
@@ -1764,7 +2144,7 @@
       toast("生成图片失败");
     }
   }
-  function downloadBlob(blob, fileName) {
+  function downloadBlob(blob, fileName, okMsg) {
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.href = url;
@@ -1775,18 +2155,35 @@
     setTimeout(function () {
       URL.revokeObjectURL(url);
     }, 4000);
-    toast("成绩卡已保存");
+    toast(okMsg || "已保存");
   }
 
   /* ---------------- global events ---------------- */
   backBtn.onclick = function () {
     if (screen === "quiz") {
-      if (!round || !round.answers.length || confirm("退出本轮？已答题目不会计入成绩。")) {
+      if (!round) {
+        screen = "home";
+        render();
+        return;
+      }
+      if (!round.answers.length) {
+        round = null;
+        answered = false;
+        selectedIdx = -1;
+        store.progress = null;
+        saveStore();
+        screen = "home";
+        render();
+        return;
+      }
+      if (confirm("退出本轮？当前进度会保留，可在首页继续。")) {
+        saveProgress();
         round = null;
         answered = false;
         selectedIdx = -1;
         screen = "home";
         render();
+        toast("进度已保存");
       }
       return;
     }
@@ -1802,6 +2199,9 @@
       if (key in map) {
         e.preventDefault();
         chooseOption(map[key]);
+      } else if (key === "0") {
+        e.preventDefault();
+        chooseOption(-1);
       }
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
