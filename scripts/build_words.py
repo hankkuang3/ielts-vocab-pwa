@@ -39,9 +39,19 @@ RAW_TATOEBA = RAW / "tatoeba"
 OUT = ROOT / "data"
 BOOKS = ["IELTSluan_2", "IELTS_3", "IELTS_2"]
 MAX_EXAMPLES = 5
-TOTAL = 800
-TIERS = {1: 300, 2: 280, 3: 220}
+TOTAL = 2000
+TIERS = {1: 800, 2: 700, 3: 500}
 MAX_ZIPF = 4.8
+MAX_FAMILY = 6
+MAX_PHRASES = 5
+MANUAL_FIXES = {
+    "commitment": {"cn": "承诺；投入；承担义务"},
+    "chase": {"us": "tʃeɪs"},
+    "resume": {"us": "rɪˈzuːm; ˈrɛzjʊmeɪ"},
+    "advent": {"us": "ˈædvent"},
+    "incorporate": {"us": "ɪnˈkɔːrpəreɪt"},
+    "tranquility": {"us": "træŋˈkwɪləti"},
+}
 POS_MAP = {
     "n": "n.",
     "v": "v.",
@@ -409,7 +419,62 @@ def find_phone(variants, field):
     return ""
 
 
-def build_entry(word, variants, all_variants=None, tatoeba=None):
+def extract_phrases(variants, word, limit=MAX_PHRASES):
+    """Collect collocations from dictionary phrase lists, preferring ones containing word."""
+    seen = set()
+    hit = []
+    other = []
+    re_word = re.compile(
+        r"\b" + re.escape(word.lower()) + r"(?:s|es|ed|d|ing|ly|er|est)?\b"
+    )
+    for e in variants:
+        try:
+            c = e["content"]["word"]["content"]
+        except (KeyError, TypeError):
+            continue
+        for p in (c.get("phrase") or {}).get("phrases", []):
+            en = (p.get("pContent") or "").strip()
+            cn = clean_cn(p.get("pCn") or "")
+            if not en or not cn:
+                continue
+            key = en.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            item = {"en": en, "cn": cn}
+            if re_word.search(en.lower()):
+                hit.append(item)
+            else:
+                other.append(item)
+    return (hit + other)[:limit]
+
+
+def extract_family(variants, word, limit=MAX_FAMILY):
+    """Collect word-family / derivative forms with POS and short Chinese gloss."""
+    out = []
+    seen = {word.lower()}
+    for e in variants:
+        try:
+            c = e["content"]["word"]["content"]
+        except (KeyError, TypeError):
+            continue
+        for rel in (c.get("relWord") or {}).get("rels", []):
+            pos = norm_pos(rel.get("pos"))
+            for item in rel.get("words", []):
+                w = (item.get("hwd") or "").strip()
+                if not single_word(w) or w.lower() in seen:
+                    continue
+                seen.add(w.lower())
+                cn = clean_cn(item.get("tran") or "")
+                if len(cn) > 22:
+                    cn = cn.split("；")[0].split("，")[0].split(",")[0]
+                out.append({"word": w, "pos": pos, "cn": cn})
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def build_entry(word, variants, all_variants=None, tatoeba=None, require_syn=True):
     all_variants = all_variants or variants
     best = None
     for e in sorted(
@@ -440,10 +505,11 @@ def build_entry(word, variants, all_variants=None, tatoeba=None):
             for s in collect_synonyms(c, clean_cn(c["trans"][0].get("tranCn")))
             if s != word
         ]
-        if not syns:
+        if not syns and require_syn:
             continue
         best = (e, c, ex, syns)
-        break
+        if syns:
+            break
     if not best:
         return None
     e, c, ex, syns = best
@@ -461,6 +527,8 @@ def build_entry(word, variants, all_variants=None, tatoeba=None):
     for p in (c.get("phrase") or {}).get("phrases", [])[:1]:
         if p.get("pContent") and p.get("pCn"):
             phrases.append(f"{p['pContent'].strip()} = {clean_cn(p['pCn'])}")
+    all_phrases = extract_phrases(all_variants or variants, word)
+    family = extract_family(all_variants or variants, word)
     mnemonic = ""
     rm = c.get("remMethod") or {}
     if isinstance(rm, dict) and rm.get("val"):
@@ -486,6 +554,8 @@ def build_entry(word, variants, all_variants=None, tatoeba=None):
         "ex_cn": ex["cn"],
         "blank_en": ex["blank"],
         "phrase": phrases[0] if phrases else "",
+        "phrases": all_phrases,
+        "family": family,
         "mnemonic": mnemonic,
         "_quality": quality,
         "_zipf": zipf_frequency(word, "en"),
@@ -660,19 +730,51 @@ def curate_synonyms(w, all_books, idf, wn_mod):
     return out
 
 
+def apply_fixes(entry):
+    fix = MANUAL_FIXES.get(entry.get("word", ""))
+    if not fix:
+        return
+    for k, v in fix.items():
+        entry[k] = v
+        if k == "cn" and entry.get("senses"):
+            entry["senses"][0]["cn"] = v
+
+
 def main():
     raw = load_books()
     all_books = load_all_books()
     tatoeba = load_tatoeba()
+
+    existing_path = OUT / "words.json"
+    existing = []
+    if existing_path.exists():
+        try:
+            existing = json.loads(existing_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = []
+    existing = [w for w in existing if isinstance(w, dict) and w.get("word")]
+    existing_words = {w["word"]: w for w in existing}
+
+    # Enrich existing entries in place; keep original IDs, order and core fields.
+    for w in existing:
+        variants = all_books.get(w["word"]) or raw.get(w["word"], [])
+        if not w.get("family"):
+            w["family"] = extract_family(variants, w["word"])
+        if not w.get("phrases"):
+            w["phrases"] = extract_phrases(variants, w["word"])
+        if not w.get("phrase") and w.get("phrases"):
+            w["phrase"] = f"{w['phrases'][0]['en']} = {w['phrases'][0]['cn']}"
+        apply_fixes(w)
+
     candidates = []
-    seen_cn = set()
+    seen_cn = {w.get("cn", "") for w in existing}
     for word, variants in raw.items():
-        if not single_word(word):
+        if not single_word(word) or word in existing_words:
             continue
         z = zipf_frequency(word, "en")
         if z == 0 or z > MAX_ZIPF:
             continue  # too basic for an "IELTS 生词" drill
-        entry = build_entry(word, variants, all_books.get(word, []))
+        entry = build_entry(word, variants, all_books.get(word, []), require_syn=False)
         if not entry:
             continue
         key = entry["cn"]
@@ -686,12 +788,28 @@ def main():
     for c in candidates:
         buckets[c["_tier"]].append(c)
 
+    existing_tier = defaultdict(int)
+    for w in existing:
+        existing_tier[w.get("diff", 1)] += 1
+    need_total = max(0, TOTAL - len(existing))
+    quotas = {
+        t: max(0, min(TIERS[t] - existing_tier.get(t, 0), need_total))
+        for t in (1, 2, 3)
+    }
+    # adjust quotas if tier totals don't line up exactly with need_total
+    short = need_total - sum(quotas.values())
+    if short > 0:
+        for t in (2, 3, 1):
+            quotas[t] += short
+            break
+
     picked = []
-    for tier, quota in TIERS.items():
+    picked_set = set()
+    for tier, quota in quotas.items():
         pool = buckets[tier]
         pool.sort(key=lambda c: (-c["_quality"], -c["_zipf"]))
         take = pool[:quota]
-        if len(take) < quota:  # top up from neighbours if a bucket is short
+        if len(take) < quota:  # top up from other buckets if a bucket is short
             for t2 in (3, 2, 1):
                 if len(take) >= quota:
                     break
@@ -701,21 +819,30 @@ def main():
         for c in take:
             c["diff"] = tier
             picked.append(c)
+            picked_set.add(c["word"])
 
-    # global dedupe just in case
-    uniq, ids = [], set()
+    # global dedupe against existing + picked
+    uniq = []
+    seen_words = set(existing_words.keys())
     for c in picked:
-        if c["word"] in ids:
+        if c["word"] in seen_words:
             continue
-        ids.add(c["word"])
+        seen_words.add(c["word"])
         uniq.append(c)
-    uniq = uniq[:TOTAL]
     uniq.sort(key=lambda c: (c["diff"], c["word"]))
 
-    words = []
+    max_id = 0
+    for w in existing:
+        m = re.match(r"w(\d+)$", str(w.get("id", "")))
+        if m:
+            max_id = max(max_id, int(m.group(1)))
+
+    words = list(existing)
     example_dist = defaultdict(int)
-    sense_total = 0
-    for i, c in enumerate(uniq, 1):
+    for w in words:
+        example_dist[len(w.get("examples") or [])] += 1
+    sense_total = sum(len(w.get("senses") or []) for w in words)
+    for c in uniq:
         word = c["word"]
         av = all_books.get(word, [])
         examples = collect_examples(
@@ -724,26 +851,29 @@ def main():
         senses = collect_senses(c["pos"], c["cn"], c["endef"], av)
         example_dist[len(examples)] += 1
         sense_total += len(senses)
-        words.append(
-            {
-                "id": f"w{i:04d}",
-                "word": c["word"],
-                "uk": c["uk"],
-                "us": c["us"],
-                "pos": c["pos"],
-                "cn": c["cn"],
-                "endef": c["endef"],
-                "syn": c["syn"],
-                "ex_en": c["ex_en"],
-                "ex_cn": c["ex_cn"],
-                "blank_en": c["blank_en"],
-                "examples": examples,
-                "senses": senses,
-                "phrase": c["phrase"],
-                "mnemonic": c["mnemonic"],
-                "diff": c["diff"],
-            }
-        )
+        max_id += 1
+        entry = {
+            "id": f"w{max_id:04d}",
+            "word": c["word"],
+            "uk": c["uk"],
+            "us": c["us"],
+            "pos": c["pos"],
+            "cn": c["cn"],
+            "endef": c["endef"],
+            "syn": c["syn"],
+            "ex_en": c["ex_en"],
+            "ex_cn": c["ex_cn"],
+            "blank_en": c["blank_en"],
+            "examples": examples,
+            "senses": senses,
+            "phrase": c["phrase"],
+            "phrases": c.get("phrases") or [],
+            "family": c.get("family") or [],
+            "mnemonic": c["mnemonic"],
+            "diff": c["diff"],
+        }
+        apply_fixes(entry)
+        words.append(entry)
 
     idf = build_idf(words)
     wn_mod = load_wordnet()
@@ -751,9 +881,12 @@ def main():
     syn_total = 0
     syn_pool = 0
     for w in words:
-        syn_info = curate_synonyms(w, all_books, idf, wn_mod)
-        w["syn"] = [x["word"] for x in syn_info]
-        w["synInfo"] = syn_info
+        if w["word"] in existing_words and w.get("synInfo") is not None:
+            syn_info = w.get("synInfo") or []
+        else:
+            syn_info = curate_synonyms(w, all_books, idf, wn_mod)
+            w["syn"] = [x["word"] for x in syn_info]
+            w["synInfo"] = syn_info
         if syn_info:
             syn_with += 1
             syn_pool += sum(1 for x in syn_info if x.get("pick"))
@@ -778,7 +911,8 @@ def main():
         "words.js": (OUT / "words.js").stat().st_size,
     }
     print(
-        f"candidates={len(candidates)} picked={len(words)} tiers={dict(dist)} sizes={sizes}"
+        f"existing={len(existing)} new={len(uniq)} candidates={len(candidates)} "
+        f"picked={len(words)} tiers={dict(dist)} sizes={sizes}"
     )
     print(
         f"examples_dist={dict(sorted(example_dist.items()))} "
@@ -787,7 +921,9 @@ def main():
     )
     print(
         f"syn_words={syn_with}/{len(words)} syn_avg={syn_total / max(len(words), 1):.2f} "
-        f"syn_pick_pool={syn_pool} wordnet={'on' if wn_mod else 'off'}"
+        f"syn_pick_pool={syn_pool} wordnet={'on' if wn_mod else 'off'} "
+        f"family={sum(1 for w in words if w.get('family'))} "
+        f"phrases={sum(1 for w in words if w.get('phrases'))}"
     )
 
 

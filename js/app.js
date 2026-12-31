@@ -2,6 +2,7 @@
   "use strict";
 
   var WORDS = window.WORDS || [];
+  var TOPICS = window.TOPICS || [];
   var BY_ID = {};
   WORDS.forEach(function (w) {
     BY_ID[w.id] = w;
@@ -14,12 +15,15 @@
   var MASTER_LEVEL = 3; // 间隔达到 14 天视为已掌握
   var ROUND_SIZES = [10, 20, 40];
   var TYPE_META = {
-    e2c: { name: "英 → 中", full: "看词选义", ratio: 0.4 },
-    c2e: { name: "中 → 英", full: "看义选词", ratio: 0.25 },
-    cloze: { name: "例句填空", full: "语境运用", ratio: 0.2 },
-    syn: { name: "同义替换", full: "近义辨析", ratio: 0.15 },
+    e2c: { name: "英 → 中", full: "看词选义", ratio: 0.3 },
+    c2e: { name: "中 → 英", full: "看义选词", ratio: 0.18 },
+    cloze: { name: "例句填空", full: "语境运用", ratio: 0.14 },
+    syn: { name: "同义替换", full: "近义辨析", ratio: 0.12 },
+    colloc: { name: "搭配选择", full: "搭配运用", ratio: 0.12 },
+    spell: { name: "中 → 英拼写", full: "看义拼写", ratio: 0.08 },
+    listen: { name: "听音拼写", full: "听音拼写", ratio: 0.06 },
   };
-  var TYPE_ORDER = ["e2c", "c2e", "cloze", "syn"];
+  var TYPE_ORDER = ["e2c", "c2e", "cloze", "syn", "colloc", "spell", "listen"];
   var LETTERS = ["A", "B", "C", "D"];
   var SPEAKER_SVG =
     '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>';
@@ -29,6 +33,7 @@
   var round = null;
   var answered = false;
   var selectedIdx = -1;
+  var typedAnswer = "";
   var lastResult = null;
 
   var view = document.getElementById("view");
@@ -225,6 +230,7 @@
       wrongBook: {},
       seen: {},
       srs: {},
+      confusions: {},
       progress: null,
       settings: { roundSize: 20 },
     };
@@ -236,6 +242,8 @@
     out.wrongBook = d.wrongBook && typeof d.wrongBook === "object" ? d.wrongBook : {};
     out.seen = d.seen && typeof d.seen === "object" ? d.seen : {};
     out.srs = d.srs && typeof d.srs === "object" ? d.srs : {};
+    out.confusions =
+      d.confusions && typeof d.confusions === "object" ? d.confusions : {};
     out.progress =
       d.progress &&
       typeof d.progress === "object" &&
@@ -296,11 +304,12 @@
       return !isMastered(x.word.id);
     }).length;
   }
-  function recordAnswer(word, isCorrect) {
+  function recordAnswer(word, isCorrect, qtype) {
     var now = Date.now();
     store.seen[word.id] = now;
     var rec = store.srs[word.id];
     if (!rec) rec = { level: -1, due: 0, last: 0, lapses: 0, reps: 0 };
+    if (qtype) rec.lastType = qtype;
     if (!isCorrect) {
       rec.level = -1;
       rec.lapses = (rec.lapses || 0) + 1;
@@ -395,6 +404,29 @@
     if (diff <= 0) return "今天";
     if (diff === 1) return "明天";
     return diff + " 天后";
+  }
+  function confusionPairs() {
+    var out = [];
+    var data = store.confusions || {};
+    Object.keys(data).forEach(function (targetId) {
+      if (!BY_ID[targetId]) return;
+      Object.keys(data[targetId] || {}).forEach(function (otherId) {
+        if (!BY_ID[otherId] || otherId === targetId) return;
+        var n = data[targetId][otherId] || 0;
+        if (n > 0) out.push({ targetId: targetId, otherId: otherId, n: n });
+      });
+    });
+    out.sort(function (a, b) {
+      return b.n - a.n;
+    });
+    return out;
+  }
+  function normAnswer(s) {
+    return String(s || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[’]/g, "'")
+      .replace(/\s+/g, " ");
   }
 
   /* ---------------- mastery & difficulty ---------------- */
@@ -503,13 +535,89 @@
     });
   }
 
-  function buildQuestion(w, type) {
+  function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  function parseColloc(w) {
+    if (!w) return null;
+    var list = [];
+    if (Array.isArray(w.phrases) && w.phrases.length) list = w.phrases.slice();
+    else if (w.phrase) list = [w.phrase];
+    var re = new RegExp(
+      "\\b" + escapeRegExp(String(w.word || "")) + "(?:s|es|ed|d|ing|ly|er|est)?\\b",
+      "i"
+    );
+    for (var k = 0; k < list.length; k++) {
+      var item = list[k];
+      var en = "";
+      var cn = "";
+      if (typeof item === "string") {
+        var parts = item.split("=");
+        en = (parts[0] || "").trim();
+        cn = parts.slice(1).join("=").trim();
+      } else if (item && item.en) {
+        en = String(item.en).trim();
+        cn = String(item.cn || "").trim();
+      }
+      if (!en || !re.test(en)) continue;
+      var blanked = en.replace(re, "______");
+      return { text: blanked, full: en, cn: cn || w.cn || "" };
+    }
+    return null;
+  }
+  function canType(w, t) {
+    if (!w) return false;
+    if (t === "syn") return synList(w).length > 0;
+    if (t === "cloze") return !!(w.blank_en && w.blank_en.indexOf("______") !== -1);
+    if (t === "colloc") return !!parseColloc(w);
+    return true;
+  }
+  function altReviewType(w, t) {
+    var map = {
+      e2c: "c2e",
+      c2e: "e2c",
+      cloze: "c2e",
+      syn: "e2c",
+      colloc: "e2c",
+      spell: "listen",
+      listen: "spell",
+    };
+    var alt = map[t];
+    return alt && canType(w, alt) ? alt : t;
+  }
+  function forceDistractor(options, correctText, type, forcedOther) {
+    if (!forcedOther || forcedOther.word === correctText) return options;
+    if (type === "e2c" && forcedOther.cn === correctText) return options;
+    var text = type === "e2c" ? forcedOther.cn : forcedOther.word;
+    if (!text) return options;
+    for (var i = 0; i < options.length; i++) {
+      if (options[i].text === text) return options;
+    }
+    for (var j = options.length - 1; j >= 0; j--) {
+      if (!options[j].correct) {
+        options[j] = { text: text, correct: false, refId: forcedOther.id };
+        return options;
+      }
+    }
+    return options;
+  }
+
+  function buildQuestion(w, type, forcedOther) {
+    if (type === "spell" || type === "listen") {
+      return { word: w, type: type, input: true, answer: w.word };
+    }
+    if (type === "syn" && !synList(w).length) {
+      return buildQuestion(w, "c2e", forcedOther);
+    }
+    if (type === "colloc" && !parseColloc(w)) {
+      return buildQuestion(w, "e2c", forcedOther);
+    }
+    if (type === "cloze" && (!w.blank_en || w.blank_en.indexOf("______") === -1)) {
+      return buildQuestion(w, "e2c", forcedOther);
+    }
     var options = [];
     var correctText = "";
     var chosenSyn = null;
-    if (type === "syn" && !synList(w).length) {
-      return buildQuestion(w, "c2e");
-    }
     if (type === "e2c") {
       correctText = w.cn;
       var used = [w.cn];
@@ -561,7 +669,7 @@
       }
       options.push({ text: correctText, correct: true, refId: null });
     } else {
-      // c2e & cloze: options are English head words
+      // c2e / cloze / colloc: options are English head words
       correctText = w.word;
       var excludeHead = [w.word].concat(w.syn || []);
       candidateWords(w, { exclude: excludeHead }).forEach(function (x) {
@@ -580,6 +688,7 @@
       }
       options.push({ text: correctText, correct: true, refId: w.id });
     }
+    options = forceDistractor(options, correctText, type, forcedOther);
     options = shuffle(options);
     var correctIndex = 0;
     options.forEach(function (o, i) {
@@ -587,41 +696,51 @@
     });
     var q = { word: w, type: type, options: options, correctIndex: correctIndex };
     if (type === "syn") q.synAnswer = chosenSyn;
+    if (type === "colloc") q.colloc = parseColloc(w);
     return q;
   }
 
   function assignQuestions(words, types) {
-    var synIdx = [];
-    types.forEach(function (t, i) {
-      if (t === "syn") synIdx.push(i);
+    var pool = shuffle(words);
+    var out = [];
+    types.forEach(function (t) {
+      var idx = -1;
+      var i;
+      for (i = 0; i < pool.length; i++) {
+        if (canType(pool[i], t)) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx === -1) {
+        var fb =
+          t === "syn"
+            ? "c2e"
+            : t === "cloze" || t === "colloc"
+            ? "e2c"
+            : t === "spell" || t === "listen"
+            ? "c2e"
+            : "e2c";
+        for (i = 0; i < pool.length; i++) {
+          if (canType(pool[i], fb)) {
+            idx = i;
+            t = fb;
+            break;
+          }
+        }
+        if (idx === -1) {
+          idx = 0;
+          t = "e2c";
+        }
+      }
+      var w = pool.splice(idx, 1)[0];
+      if (w && store.srs[w.id] && store.srs[w.id].lastType === t) {
+        t = altReviewType(w, t);
+      }
+      var q = buildQuestion(w, t);
+      if (q) out.push(q);
     });
-    var withSyn = shuffle(
-      words.filter(function (w) {
-        return synList(w).length > 0;
-      })
-    );
-    var withoutSyn = shuffle(
-      words.filter(function (w) {
-        return !synList(w).length;
-      })
-    );
-    var assigned = new Array(words.length);
-    synIdx.forEach(function (i) {
-      if (withSyn.length) assigned[i] = withSyn.shift();
-    });
-    var rest = shuffle(withSyn.concat(withoutSyn));
-    var k = 0;
-    for (var i = 0; i < words.length; i++) {
-      if (!assigned[i]) assigned[i] = rest[k++];
-    }
-    return assigned
-      .map(function (w, j) {
-        var t = types[j];
-        if (t === "syn" && !synList(w).length) t = "c2e";
-        if (t === "cloze" && (!w.blank_en || w.blank_en.indexOf("______") === -1)) t = "e2c";
-        return buildQuestion(w, t);
-      })
-      .filter(Boolean);
+    return out;
   }
 
   function currentRoundSize() {
@@ -725,14 +844,13 @@
         round: round,
         answered: answered,
         selectedIdx: selectedIdx,
+        typedAnswer: typedAnswer,
         savedAt: Date.now(),
       };
     }
     saveStore();
   }
-  function beginRound(mode, words) {
-    var types = typePlan(words.length);
-    var questions = assignQuestions(words, types);
+  function beginQuestions(mode, questions) {
     round = {
       mode: mode,
       questions: questions,
@@ -744,9 +862,15 @@
     };
     answered = false;
     selectedIdx = -1;
+    typedAnswer = "";
     screen = "quiz";
     saveProgress();
     render();
+  }
+  function beginRound(mode, words) {
+    var types = typePlan(words.length);
+    var questions = assignQuestions(words, types);
+    beginQuestions(mode, questions);
   }
   function resumeRound() {
     var p = store.progress;
@@ -757,6 +881,7 @@
     round = p.round;
     answered = !!p.answered;
     selectedIdx = typeof p.selectedIdx === "number" ? p.selectedIdx : -1;
+    typedAnswer = typeof p.typedAnswer === "string" ? p.typedAnswer : "";
     screen = "quiz";
     render();
   }
@@ -772,17 +897,53 @@
     }
     beginRound(mode, words);
   }
+  function startConfusionRound() {
+    if (store.progress && !confirm("开始新一轮会覆盖上次未完成的练习，确定吗？")) return;
+    var size = currentRoundSize();
+    var pairs = confusionPairs().slice(0, size);
+    if (!pairs.length) {
+      toast("还没有易混词记录，答错选择题后会自动积累");
+      return;
+    }
+    var cycle = ["e2c", "c2e", "syn", "cloze", "colloc"];
+    var questions = [];
+    pairs.forEach(function (p, i) {
+      var w = BY_ID[p.targetId];
+      var other = BY_ID[p.otherId];
+      if (!w || !other) return;
+      var t = cycle[i % cycle.length];
+      if (!canType(w, t)) t = canType(w, "e2c") ? "e2c" : "c2e";
+      var q = buildQuestion(w, t, other);
+      if (q) questions.push(q);
+    });
+    if (!questions.length) {
+      toast("暂时没有可练习的易混词");
+      return;
+    }
+    beginQuestions("confuse", questions);
+  }
 
   /* ---------------- quiz flow ---------------- */
   function currentQ() {
     return round.questions[round.idx];
   }
+  function currentIsCorrect(q) {
+    if (q.input) {
+      for (var k = round.answers.length - 1; k >= 0; k--) {
+        if (round.answers[k].wordId === q.word.id) return !!round.answers[k].correct;
+      }
+      return false;
+    }
+    return selectedIdx === q.correctIndex;
+  }
   function chooseOption(i) {
     if (answered || !round) return;
     var q = currentQ();
+    if (q.input) return;
     if (i !== -1 && (i < 0 || i >= q.options.length)) return;
     answered = true;
     selectedIdx = i;
+    var opt = i >= 0 ? q.options[i] : null;
     var isCorrect = i === q.correctIndex;
     round.answers.push({
       type: q.type,
@@ -790,9 +951,46 @@
       diff: q.word.diff,
       correct: isCorrect,
       unknown: i === -1,
+      chosen: opt ? opt.text : "",
+      chosenRefId: opt && opt.refId ? opt.refId : null,
+    });
+    if (!isCorrect) {
+      round.wrongIds.push(q.word.id);
+      if (opt && opt.refId && opt.refId !== q.word.id) {
+        if (!store.confusions) store.confusions = {};
+        if (!store.confusions[q.word.id]) store.confusions[q.word.id] = {};
+        store.confusions[q.word.id][opt.refId] =
+          (store.confusions[q.word.id][opt.refId] || 0) + 1;
+      }
+    }
+    recordAnswer(q.word, isCorrect, q.type);
+    saveProgress();
+    renderQuiz();
+  }
+  function submitInput() {
+    if (answered || !round) return;
+    var q = currentQ();
+    if (!q.input) return;
+    var el = document.getElementById("answerInput");
+    var val = el ? String(el.value || "").trim() : "";
+    if (!val) {
+      toast("先输入你的答案");
+      return;
+    }
+    typedAnswer = val;
+    answered = true;
+    selectedIdx = -1;
+    var isCorrect = normAnswer(val) === normAnswer(q.answer);
+    round.answers.push({
+      type: q.type,
+      wordId: q.word.id,
+      diff: q.word.diff,
+      correct: isCorrect,
+      unknown: false,
+      input: val,
     });
     if (!isCorrect) round.wrongIds.push(q.word.id);
-    recordAnswer(q.word, isCorrect);
+    recordAnswer(q.word, isCorrect, q.type);
     saveProgress();
     renderQuiz();
   }
@@ -802,6 +1000,7 @@
       round.idx += 1;
       answered = false;
       selectedIdx = -1;
+      typedAnswer = "";
       saveProgress();
       render();
     } else {
@@ -844,6 +1043,7 @@
     round = null;
     answered = false;
     selectedIdx = -1;
+    typedAnswer = "";
     store.progress = null;
     saveStore();
     screen = "result";
@@ -859,6 +1059,7 @@
     else if (screen === "result") renderResult();
     else if (screen === "wrongbook") renderWrongBook();
     else if (screen === "history") renderHistory();
+    else if (screen === "topics") renderTopics();
     window.scrollTo(0, 0);
   }
 
@@ -871,6 +1072,7 @@
     var due = dueCount();
     var streak = studyStreak();
     var fresh = newWordCount();
+    var confusions = confusionPairs();
     var progress = store.progress;
     var recentHtml = "";
     if (rounds.length) {
@@ -889,7 +1091,13 @@
               r.total +
               '</div><div class="recent-meta">' +
               fmtDate(r.ts) +
-              (r.mode === "wrong" ? " · 错词专练" : r.mode === "review" ? " · 今日复习" : "") +
+              (r.mode === "wrong"
+                ? " · 错词专练"
+                : r.mode === "review"
+                ? " · 今日复习"
+                : r.mode === "confuse"
+                ? " · 易混词专项"
+                : "") +
               "</div></div><span class=\"band-chip\">" +
               esc(roundLevel(r)) +
               "</span></div>"
@@ -953,6 +1161,14 @@
       (todo
         ? '<button class="btn btn-secondary" id="wrongDrillBtn">只练错词（' + Math.min(todo, size) + " 词）</button>"
         : "") +
+      (confusions.length
+        ? '<button class="btn btn-secondary" id="confuseBtn">易混词专项（' +
+          Math.min(confusions.length, size) +
+          " 组）</button>"
+        : "") +
+      (TOPICS.length
+        ? '<button class="btn btn-secondary" id="topicsBtn">话题词伙（' + TOPICS.length + " 个话题）</button>"
+        : "") +
       '<div class="btn-row">' +
       '<button class="btn btn-secondary" id="wbBtn">错词本' + (todo ? "（" + todo + "）" : "") + "</button>" +
       '<button class="btn btn-secondary" id="hisBtn">历史成绩</button>' +
@@ -966,7 +1182,7 @@
       targets[2] +
       " / 难词 " +
       targets[3] +
-      "）。普通轮次会优先安排到期复习词和未学新词。<br>掌握度按题目难度加权计算，仅反映本词库内的词汇识别水平，不代表雅思考试成绩。" +
+      "）。普通轮次会优先安排到期复习词和未学新词；答错选择题会自动积累易混词对。<br>掌握度按题目难度加权计算，仅反映本词库内的词汇识别水平，不代表雅思考试成绩。" +
       "</div>" +
       '<div class="section-title">学习数据</div>' +
       '<div class="btn-row">' +
@@ -990,6 +1206,14 @@
     if (drill)
       drill.onclick = function () {
         startRound("wrong");
+      };
+    var confuseBtn = $("#confuseBtn");
+    if (confuseBtn) confuseBtn.onclick = startConfusionRound;
+    var topicsBtn = $("#topicsBtn");
+    if (topicsBtn)
+      topicsBtn.onclick = function () {
+        screen = "topics";
+        render();
       };
     view.querySelectorAll(".seg-btn").forEach(function (b) {
       b.onclick = function () {
@@ -1206,6 +1430,22 @@
         esc(w.phrase) +
         "</div>";
     }
+    if (w.family && w.family.length) {
+      extra +=
+        '<div class="detail-line"><span class="detail-label">词族 / 派生</span>' +
+        w.family
+          .map(function (f) {
+            return (
+              '<span class="pill family-pill">' +
+              esc(f.word) +
+              (f.pos ? " · " + esc(f.pos) : "") +
+              (f.cn ? " " + esc(f.cn) : "") +
+              "</span>"
+            );
+          })
+          .join(" ") +
+        "</div>";
+    }
     if (w.mnemonic) {
       extra +=
         '<div class="detail-line"><span class="detail-label">记忆</span>' +
@@ -1218,6 +1458,7 @@
         if (examples.length > 1) bits.push("例句 " + examples.length + " 条");
         if (senses.length > 1) bits.push("义项 " + senses.length + " 个");
         if (w.phrase) bits.push("常用搭配");
+        if (w.family && w.family.length) bits.push("词族");
         if (w.mnemonic) bits.push("记忆法");
         html +=
           '<details class="more-details"><summary>展开更多：' +
@@ -1251,6 +1492,21 @@
     return bits.join(" ");
   }
   function correctAnswerHtml(q) {
+    if (q.input) {
+      var ph = q.word.uk ? "英 /" + q.word.uk + "/" : q.word.us ? "美 /" + q.word.us + "/" : "";
+      return (
+        '<div class="fb-answer-box">' +
+        '<div class="fb-answer-label">正确答案</div>' +
+        '<div class="fb-answer-main">' +
+        esc(q.word.word) +
+        " " +
+        speakBtnHtml(q.word.word, "uk") +
+        "</div>" +
+        '<div class="fb-answer-sub">' +
+        esc(wordGloss(q.word) + (ph ? " · " + ph : "")) +
+        "</div></div>"
+      );
+    }
     var opt = q.options[q.correctIndex];
     var ref = opt.refId ? BY_ID[opt.refId] : null;
     var label = "正确答案";
@@ -1406,6 +1662,38 @@
         '</div><div class="prompt-cn">' +
         esc(q.word.ex_cn) +
         "</div>";
+    } else if (q.type === "colloc") {
+      var colloc = q.colloc || parseColloc(q.word) || { text: q.word.phrase || "", cn: q.word.cn };
+      promptHtml =
+        '<div class="qtype-tag plain" style="display:inline-block;margin-bottom:10px">根据搭配和中文，选择最合适的词</div>' +
+        '<div class="prompt-sentence">' +
+        esc(colloc.text) +
+        '</div><div class="prompt-cn">' +
+        esc(colloc.cn) +
+        "</div>";
+    } else if (q.type === "spell") {
+      promptHtml =
+        '<div class="word-hero"><div class="word-main zh">' +
+        esc(q.word.cn) +
+        "</div>" +
+        (q.word.pos ? '<div style="margin-top:8px"><span class="pill">' + esc(q.word.pos) + "</span></div>" : "") +
+        '</div><div class="entry-endef" style="text-align:center;margin-bottom:4px">根据中文写出英文单词</div>' +
+        '<div class="spell-hint">首字母 ' +
+        esc(String(q.word.word).charAt(0).toUpperCase()) +
+        " · 共 " +
+        String(q.word.word).length +
+        " 个字母</div>";
+    } else if (q.type === "listen") {
+      promptHtml =
+        '<div class="listen-panel">' +
+        '<button class="listen-big" id="listenBigBtn" aria-label="播放发音">' +
+        SPEAKER_SVG +
+        "<span>点击播放发音</span></button>" +
+        '<div class="listen-accents">' +
+        '<button class="btn btn-secondary" data-listen="uk">英音</button>' +
+        '<button class="btn btn-secondary" data-listen="us">美音</button>' +
+        "</div></div>" +
+        '<div class="entry-endef" style="text-align:center;margin-bottom:4px">听发音，写出完整的英文单词</div>';
     } else {
       promptHtml =
         '<div class="word-hero"><div class="word-main">' +
@@ -1417,44 +1705,75 @@
         '<div class="entry-endef" style="text-align:center;margin-bottom:4px">选出与它意思最接近的词</div>';
     }
 
-    var optionsHtml = q.options
-      .map(function (o, i) {
-        var cls = "option";
-        if (answered) {
-          if (i === q.correctIndex) cls += " correct";
-          else if (i === selectedIdx) cls += " wrong";
-          else cls += " dim";
-        }
-        return (
-          '<button class="' +
-          cls +
-          '" data-i="' +
-          i +
-          '" ' +
-          (answered ? "disabled" : "") +
-          '><span class="opt-key">' +
-          LETTERS[i] +
-          '</span><span class="opt-text">' +
-          esc(o.text) +
-          "</span></button>"
-        );
-      })
-      .join("");
+    var isInput = !!q.input;
+    var shownInput = typedAnswer;
+    if (answered && !shownInput && round.answers.length) {
+      var lastInputAns = round.answers[round.answers.length - 1];
+      if (lastInputAns && lastInputAns.input) shownInput = lastInputAns.input;
+    }
+    var optionsHtml = "";
+    if (!isInput) {
+      optionsHtml = q.options
+        .map(function (o, i) {
+          var cls = "option";
+          if (answered) {
+            if (i === q.correctIndex) cls += " correct";
+            else if (i === selectedIdx) cls += " wrong";
+            else cls += " dim";
+          }
+          return (
+            '<button class="' +
+            cls +
+            '" data-i="' +
+            i +
+            '" ' +
+            (answered ? "disabled" : "") +
+            '><span class="opt-key">' +
+            LETTERS[i] +
+            '</span><span class="opt-text">' +
+            esc(o.text) +
+            "</span></button>"
+          );
+        })
+        .join("");
+    }
+    var inputHtml = "";
+    if (isInput) {
+      inputHtml =
+        '<div class="answer-row"><input id="answerInput" class="answer-input" type="text" inputmode="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="输入英文单词" value="' +
+        esc(shownInput) +
+        '"' +
+        (answered ? " disabled" : "") +
+        ' /><button class="btn btn-primary answer-submit" id="submitAnswerBtn"' +
+        (answered ? " disabled" : "") +
+        ">确认</button></div>";
+    }
 
     var fbHtml = "";
     var actionHtml = "";
     if (answered) {
-      var isCorrect = selectedIdx === q.correctIndex;
-      var isUnknown = selectedIdx < 0;
-      var summaryHtml =
-        correctAnswerHtml(q) +
-        (isCorrect || isUnknown ? "" : wrongPickHtml(q, selectedIdx));
+      var isCorrect = currentIsCorrect(q);
+      var isUnknown = !q.input && selectedIdx < 0;
+      var summaryHtml = correctAnswerHtml(q);
+      if (!isCorrect) {
+        if (q.input) {
+          summaryHtml +=
+            '<div class="fb-note fb-picked">你的输入：<span class="fb-picked-text">' +
+            esc(shownInput) +
+            "</span></div>";
+        } else if (!isUnknown) {
+          summaryHtml += wrongPickHtml(q, selectedIdx);
+        }
+      }
       var detailsLabel = "";
       var detailsHtml = "";
       if (q.type === "syn") {
         detailsLabel = "详解：近义词对照" + (isCorrect ? "" : " · 其他选项释义");
         detailsHtml =
           (isCorrect ? "" : optionGlossHtml(q, selectedIdx)) + synPairHtml(q);
+      } else if (q.input) {
+        detailsLabel = "详解：完整词条（音标 / 例句 / 搭配 / 记忆）";
+        detailsHtml = entryDetailHtml(q.word, { compact: true });
       } else {
         detailsLabel = isCorrect
           ? "详解：完整词条（音标 / 例句 / 搭配 / 记忆）"
@@ -1463,12 +1782,21 @@
           (isCorrect ? "" : optionGlossHtml(q, selectedIdx)) +
           entryDetailHtml(q.word, { compact: true });
       }
+      var verdict = isCorrect
+        ? q.input
+          ? "✓ 拼写正确"
+          : "✓ 答对了"
+        : isUnknown
+        ? "未掌握，看看正确答案"
+        : q.input
+        ? "✗ 拼写有误，看看正确答案"
+        : "✗ 答错了，看看正确答案";
       fbHtml =
         '<div class="feedback" id="fb">' +
         '<div class="fb-title ' +
         (isCorrect ? "correct" : "wrong") +
         '">' +
-        (isCorrect ? "✓ 答对了" : isUnknown ? "未掌握，看看正确答案" : "✗ 答错了，看看正确答案") +
+        verdict +
         "</div>" +
         summaryHtml +
         (detailsHtml
@@ -1499,27 +1827,59 @@
       "</span></div>" +
       '<div class="card question">' +
       promptHtml +
-      '<div class="options">' +
-      optionsHtml +
-      "</div>" +
-      (answered
-        ? ""
-        : '<button class="btn btn-ghost unknown-btn" id="unknownBtn">不认识，直接看答案</button>') +
+      (isInput
+        ? inputHtml
+        : '<div class="options">' +
+          optionsHtml +
+          "</div>" +
+          (answered
+            ? ""
+            : '<button class="btn btn-ghost unknown-btn" id="unknownBtn">不认识，直接看答案</button>')) +
       fbHtml +
       "</div>" +
       actionHtml;
 
     bindSpeak();
-    view.querySelectorAll(".option").forEach(function (btn) {
-      btn.onclick = function () {
-        chooseOption(parseInt(btn.getAttribute("data-i"), 10));
+    if (!isInput) {
+      view.querySelectorAll(".option").forEach(function (btn) {
+        btn.onclick = function () {
+          chooseOption(parseInt(btn.getAttribute("data-i"), 10));
+        };
+      });
+      var unknownBtn = $("#unknownBtn");
+      if (unknownBtn)
+        unknownBtn.onclick = function () {
+          chooseOption(-1);
+        };
+    } else {
+      var submitBtn = $("#submitAnswerBtn");
+      if (submitBtn) submitBtn.onclick = submitInput;
+      var inputEl = $("#answerInput");
+      if (inputEl && !answered) {
+        inputEl.onkeydown = function (e) {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            submitInput();
+          }
+        };
+      }
+    }
+    view.querySelectorAll("[data-listen]").forEach(function (b) {
+      b.onclick = function () {
+        speak(q.word.word, b.getAttribute("data-listen"));
       };
     });
-    var unknownBtn = $("#unknownBtn");
-    if (unknownBtn)
-      unknownBtn.onclick = function () {
-        chooseOption(-1);
+    var listenBig = $("#listenBigBtn");
+    if (listenBig)
+      listenBig.onclick = function () {
+        speak(q.word.word, "uk");
       };
+    if (!answered && q.type === "listen") {
+      setTimeout(function () {
+        if (round && !answered && currentQ() === q) speak(q.word.word, "uk");
+      }, 260);
+    }
     var nextBtn = $("#nextBtn");
     if (nextBtn) nextBtn.onclick = nextQuestion;
     if (answered) {
@@ -1643,6 +2003,18 @@
       if (w.phrase) {
         html += '<div class="print-line"><b>常用搭配：</b>' + esc(w.phrase) + "</div>";
       }
+      if (w.family && w.family.length) {
+        html +=
+          '<div class="print-line"><b>词族 / 派生：</b>' +
+          esc(
+            w.family
+              .map(function (f) {
+                return f.word + (f.pos ? " (" + f.pos + ")" : "") + (f.cn ? " " + f.cn : "");
+              })
+              .join("；")
+          ) +
+          "</div>";
+      }
       if (w.mnemonic) {
         html += '<div class="print-line"><b>记忆：</b>' + esc(w.mnemonic) + "</div>";
       }
@@ -1690,6 +2062,28 @@
     );
   }
 
+  function diagnosticTip(r) {
+    var worst = null;
+    TYPE_ORDER.forEach(function (t) {
+      var b = r.byType && r.byType[t];
+      if (!b || !b.total) return;
+      var rate = b.correct / b.total;
+      if (!worst || rate < worst.rate) worst = { type: t, rate: rate };
+    });
+    if (!worst) return "";
+    if (worst.rate >= 0.8) return "各题型表现比较均衡，保持每日复习节奏，重点关注到期词和错词巩固。";
+    var tips = {
+      e2c: "看词选义偏弱：先抓每个词的核心主释义，确保看到单词能快速反应出主要意思。",
+      c2e: "看义选词偏弱：加强主动回忆，可以配合中译英拼写题一起练。",
+      cloze: "例句填空偏弱：注意词性、搭配和上下文线索，背单词时连例句一起读。",
+      syn: "近义辨析偏弱：重点看「详解」里的双词对照，区分近义词的使用语境。",
+      colloc: "搭配运用偏弱：把单词和常用搭配一起记，而不是只背中文释义。",
+      spell: "看义拼写偏弱：从「认识」过渡到「会拼写」，多练拼写题并朗读单词。",
+      listen: "听音拼写偏弱：多听发音并跟读，注意音形对应和拼写细节。",
+    };
+    return tips[worst.type] || "";
+  }
+
   function renderResult() {
     var r = lastResult;
     if (!r) {
@@ -1697,10 +2091,10 @@
       render();
       return;
     }
-    var order = ["e2c", "c2e", "cloze", "syn"];
+    var order = TYPE_ORDER;
     var bdHtml = order
       .filter(function (t) {
-        return r.byType[t];
+        return r.byType && r.byType[t];
       })
       .map(function (t) {
         var b = r.byType[t];
@@ -1738,7 +2132,13 @@
       '<div class="card">' +
       '<div class="result-hero">' +
       '<div class="result-eyebrow">' +
-      (r.mode === "wrong" ? "错词专练完成" : r.mode === "review" ? "今日复习完成" : "本轮完成") +
+      (r.mode === "wrong"
+        ? "错词专练完成"
+        : r.mode === "review"
+        ? "今日复习完成"
+        : r.mode === "confuse"
+        ? "易混词专项完成"
+        : "本轮完成") +
       "</div>" +
       '<div class="band-big">' +
       esc(roundLevel(r)) +
@@ -1761,7 +2161,13 @@
       "</div>" +
       '<div class="breakdown">' +
       bdHtml +
-      "</div></div>" +
+      "</div>" +
+      (diagnosticTip(r)
+        ? '<div class="result-tip"><span class="detail-label">诊断建议</span>' +
+          esc(diagnosticTip(r)) +
+          "</div>"
+        : "") +
+      "</div>" +
       '<div class="note">加权正确率按题目难度计算；掌握度仅反映本词库内的词汇识别水平，不代表雅思考试成绩。</div>' +
       "</div>" +
       '<div class="btn-stack" style="margin-top:14px">' +
@@ -1910,6 +2316,46 @@
     });
   }
 
+  function renderTopics() {
+    var html =
+      '<h1 class="home-title" style="font-size:22px;margin-top:0">话题词伙</h1>' +
+      '<p class="home-sub">按雅思写作 / 口语常见话题整理的高频搭配，点击喇叭可跟读，也可复制整组用于背诵。</p>';
+    TOPICS.forEach(function (t, idx) {
+      html +=
+        '<div class="card topic-card"><div class="topic-head"><div><div class="topic-title">' +
+        esc(t.title) +
+        '</div><div class="topic-en">' +
+        esc(t.en) +
+        '</div></div><button class="btn btn-ghost topic-copy" data-copy-topic="' +
+        idx +
+        '">复制本话题</button></div>';
+      t.items.forEach(function (it) {
+        html +=
+          '<div class="topic-item"><div class="topic-en-line">' +
+          esc(it.en) +
+          " " +
+          speakBtnHtml(it.en, "uk", "speak-sm") +
+          '</div><div class="topic-cn">' +
+          esc(it.cn) +
+          "</div></div>";
+      });
+      html += "</div>";
+    });
+    view.innerHTML = html;
+    bindSpeak();
+    view.querySelectorAll("[data-copy-topic]").forEach(function (b) {
+      b.onclick = function () {
+        var t = TOPICS[parseInt(b.getAttribute("data-copy-topic"), 10)];
+        if (!t) return;
+        var lines = [t.title + " · " + t.en, ""];
+        t.items.forEach(function (it) {
+          lines.push(it.en + " — " + it.cn);
+        });
+        copyText(lines.join("\n"), "本话题词伙已复制");
+      };
+    });
+  }
+
   function renderHistory() {
     var rounds = store.rounds.slice().reverse();
     var html =
@@ -1950,6 +2396,8 @@
           ? '<span class="pill">错词专练</span>'
           : r.mode === "review"
           ? '<span class="pill">今日复习</span>'
+          : r.mode === "confuse"
+          ? '<span class="pill">易混词专项</span>'
           : "") +
         '<span class="band-chip" style="margin-left:auto">' +
         esc(roundLevel(r)) +
@@ -2075,32 +2523,36 @@
       ctx.fillText(s.l, x + sw / 2, 864);
     });
 
-    var order = ["e2c", "c2e", "cloze", "syn"];
-    var rows = order.filter(function (t) {
+    var rows = TYPE_ORDER.filter(function (t) {
       return r.byType && r.byType[t];
     });
     if (rows.length) {
-      var top = 974;
+      var top = 950;
+      var gap = Math.min(62, Math.floor((H - 236 - top) / rows.length));
       rows.forEach(function (t, idx) {
         var b = r.byType[t];
         var rate = b.total ? b.correct / b.total : 0;
-        var y = top + idx * 62;
+        var y = top + idx * gap;
+        var labelSize = gap < 46 ? 23 : 28;
+        var mid = Math.round(gap * 0.55);
         ctx.textAlign = "left";
         ctx.fillStyle = "#57534e";
-        ctx.font = "400 28px " + sans;
-        ctx.fillText(TYPE_META[t].full, 150, y + 30);
+        ctx.font = "400 " + labelSize + "px " + sans;
+        ctx.fillText(TYPE_META[t].full, 150, y + mid);
+        var barH = gap < 46 ? 10 : 13;
+        var barY = y + mid - barH - 3;
         ctx.fillStyle = "#eeedec";
-        roundRect(ctx, 390, y + 16, 400, 13, 7);
+        roundRect(ctx, 390, barY, 400, barH, 7);
         ctx.fill();
         if (rate > 0) {
           ctx.fillStyle = "#0f766e";
-          roundRect(ctx, 390, y + 16, Math.max(14, 400 * rate), 13, 7);
+          roundRect(ctx, 390, barY, Math.max(14, 400 * rate), barH, 7);
           ctx.fill();
         }
         ctx.fillStyle = "#78716c";
-        ctx.font = "400 26px " + sans;
+        ctx.font = "400 " + (gap < 46 ? 22 : 26) + "px " + sans;
         ctx.textAlign = "right";
-        ctx.fillText(b.correct + "/" + b.total, W - 150, y + 30);
+        ctx.fillText(b.correct + "/" + b.total, W - 150, y + mid);
       });
     }
 
@@ -2219,6 +2671,14 @@
   document.addEventListener("keydown", function (e) {
     if (screen !== "quiz") return;
     if (!answered) {
+      var q = currentQ();
+      if (q && q.input) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitInput();
+        }
+        return;
+      }
       var key = e.key.toLowerCase();
       var map = { "1": 0, "2": 1, "3": 2, "4": 3, a: 0, b: 1, c: 2, d: 3 };
       if (key in map) {

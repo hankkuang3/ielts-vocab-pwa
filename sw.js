@@ -1,10 +1,11 @@
-const CACHE = "ielts-vocab-v5";
+const CACHE = "ielts-vocab-v6";
 const ASSETS = [
   "./",
   "./index.html",
   "./css/style.css",
   "./js/app.js",
   "./data/words.js",
+  "./data/topics.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
