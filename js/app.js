@@ -3,9 +3,12 @@
 
   var WORDS = window.WORDS || [];
   var TOPICS = window.TOPICS || [];
+  var AUDIO_INDEX = window.AUDIO_INDEX || null;
   var BY_ID = {};
+  var BY_WORD = {};
   WORDS.forEach(function (w) {
     BY_ID[w.id] = w;
+    if (w.word) BY_WORD[String(w.word).toLowerCase()] = w;
   });
 
   var STORE_KEY = "ielts_vocab_v2";
@@ -168,18 +171,168 @@
     });
     return local[0] || exact[0];
   }
-  function speak(text, accent) {
+  var audioCtx = null;
+  var audioBuffers = {};
+  var audioLoading = {};
+  var activeAudioSource = null;
+  var audioPlayToken = 0;
+
+  function getAudioCtx() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!audioCtx) {
+      try {
+        audioCtx = new AC();
+      } catch (e) {
+        audioCtx = null;
+      }
+    }
+    return audioCtx;
+  }
+  function unlockAudio() {
+    var ctx = getAudioCtx();
+    if (ctx && ctx.state === "suspended") {
+      try {
+        ctx.resume();
+      } catch (e) {}
+    }
+  }
+  try {
+    document.addEventListener("pointerdown", unlockAudio, { passive: true });
+    document.addEventListener("touchstart", unlockAudio, { passive: true });
+    document.addEventListener("keydown", unlockAudio, { passive: true });
+  } catch (e) {}
+  function localAudioInfo(wordId, accent) {
+    if (!AUDIO_INDEX || !AUDIO_INDEX[accent]) return null;
+    var arr = AUDIO_INDEX[accent][wordId];
+    if (!arr || arr.length < 3) return null;
+    return { chunk: arr[0], start: arr[1], dur: arr[2] };
+  }
+  function loadAudioBuffer(accent, chunk) {
+    var key = accent + ":" + chunk;
+    if (audioBuffers[key]) return Promise.resolve(audioBuffers[key]);
+    if (audioLoading[key]) return audioLoading[key];
+    var ctx = getAudioCtx();
+    if (!ctx) return Promise.reject(new Error("no audio context"));
+    var url = "audio/" + accent + "/" + chunk + ".m4a";
+    audioLoading[key] = fetch(url)
+      .then(function (res) {
+        if (!res.ok) throw new Error("audio " + res.status);
+        return res.arrayBuffer();
+      })
+      .then(function (ab) {
+        return new Promise(function (resolve, reject) {
+          var settled = false;
+          var done = function (buf) {
+            if (settled) return;
+            settled = true;
+            audioBuffers[key] = buf;
+            audioLoading[key] = null;
+            resolve(buf);
+          };
+          var fail = function (err) {
+            if (settled) return;
+            settled = true;
+            audioLoading[key] = null;
+            reject(err || new Error("decode failed"));
+          };
+          try {
+            var p = ctx.decodeAudioData(ab, done, fail);
+            if (p && p.then) p.then(done, fail);
+          } catch (e) {
+            fail(e);
+          }
+        });
+      })
+      .catch(function (err) {
+        audioLoading[key] = null;
+        throw err;
+      });
+    return audioLoading[key];
+  }
+  function stopLocalAudio() {
+    audioPlayToken += 1;
+    if (activeAudioSource) {
+      try {
+        activeAudioSource.stop();
+      } catch (e) {}
+      activeAudioSource = null;
+    }
+  }
+  function stopAllAudio() {
+    stopLocalAudio();
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (e) {}
+    }
+  }
+  function playLocalAudio(wordId, accent) {
+    var info = localAudioInfo(wordId, accent);
+    if (!info) return false;
+    var ctx = getAudioCtx();
+    if (!ctx) return false;
+    try {
+      if (ctx.state === "suspended") ctx.resume();
+    } catch (e) {}
+    stopLocalAudio();
+    var token = audioPlayToken;
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (e) {}
+    }
+    loadAudioBuffer(accent, info.chunk)
+      .then(function (buf) {
+        if (token !== audioPlayToken) return;
+        if (!buf) throw new Error("empty audio");
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        if (ctx.createGain) {
+          var gain = ctx.createGain();
+          gain.gain.value = 1;
+          src.connect(gain);
+          gain.connect(ctx.destination);
+        } else {
+          src.connect(ctx.destination);
+        }
+        activeAudioSource = src;
+        var offset = Math.min(Math.max(0, info.start), Math.max(0, buf.duration - 0.02));
+        var dur = Math.max(0.05, info.dur) + 0.03;
+        try {
+          src.start(0, offset, dur);
+        } catch (e) {
+          src.start(0, offset);
+        }
+        src.onended = function () {
+          if (activeAudioSource === src) activeAudioSource = null;
+        };
+      })
+      .catch(function () {
+        if (token !== audioPlayToken) return;
+        var w = BY_ID[wordId];
+        ttsSpeak(w ? w.word : wordId, accent);
+      });
+    return true;
+  }
+  function ttsSpeak(text, accent) {
     if (!("speechSynthesis" in window)) {
-      toast("当前浏览器不支持朗读");
+      toast("当前浏览器不支持朗读，请检查浏览器或系统语音设置");
       return;
     }
     try {
-      window.speechSynthesis.cancel();
+      var synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
       var isUS = accent === "us";
       var u = new SpeechSynthesisUtterance(text);
       u.lang = isUS ? "en-US" : "en-GB";
       var voices = getVoices();
       var voice = pickVoice(accent);
+      if (!voice) {
+        voice = voices.filter(function (v) {
+          return /^en/i.test(String(v.lang || ""));
+        })[0];
+      }
       if (voice) {
         u.voice = voice;
       } else if (voices.length) {
@@ -189,9 +342,22 @@
           toast((isUS ? "美音" : "英音") + "语音包缺失，已使用系统默认发音");
         }
       }
-      u.rate = 0.95;
-      window.speechSynthesis.speak(u);
-    } catch (e) {}
+      u.rate = 0.9;
+      u.onerror = function (ev) {
+        if (ev && ev.error && ev.error !== "canceled" && ev.error !== "interrupted") {
+          toast("朗读失败，请检查系统音量或媒体设置");
+        }
+      };
+      synth.speak(u);
+    } catch (e) {
+      toast("朗读失败，请检查系统音量或媒体设置");
+    }
+  }
+  function speak(text, accent) {
+    var key = String(text || "").trim().toLowerCase();
+    var w = BY_WORD[key];
+    if (w && playLocalAudio(w.id, accent)) return;
+    ttsSpeak(text, accent);
   }
   function copyText(text, okMsg) {
     var done = function () {
@@ -431,12 +597,17 @@
 
   /* ---------------- mastery & difficulty ---------------- */
   function bandFor(rate) {
-    if (rate >= 0.95) return { level: "优秀", label: "词汇掌握很扎实，继续保持" };
-    if (rate >= 0.85) return { level: "良好", label: "高频词掌握良好，保持住" };
-    if (rate >= 0.75) return { level: "中等偏上", label: "核心词基本过关，继续补盲区" };
-    if (rate >= 0.6) return { level: "中等", label: "基础不错，难词还需巩固" };
-    if (rate >= 0.45) return { level: "待提升", label: "常见词还需多复习巩固" };
-    return { level: "需巩固", label: "高频词还需系统过一轮" };
+    if (rate >= 0.95) return { range: "8.0–8.5", level: "优秀", label: "词汇掌握很扎实，继续保持" };
+    if (rate >= 0.85) return { range: "7.5–8.0", level: "良好", label: "高频词掌握良好，保持住" };
+    if (rate >= 0.75) return { range: "7.0–7.5", level: "中等偏上", label: "核心词基本过关，继续补盲区" };
+    if (rate >= 0.6) return { range: "6.5–7.0", level: "中等", label: "基础不错，难词还需巩固" };
+    if (rate >= 0.45) return { range: "6.0–6.5", level: "待提升", label: "常见词还需多复习巩固" };
+    return { range: "5.0–6.0", level: "需巩固", label: "高频词还需系统过一轮" };
+  }
+  function roundBand(r) {
+    if (r && r.bandRange) return r.bandRange;
+    if (r && r.band && /^[0-9]/.test(String(r.band))) return r.band;
+    return bandFor((r && r.scoreRate) || 0).range;
   }
   function roundLevel(r) {
     if (r && r.level) return r.level;
@@ -879,9 +1050,23 @@
       return;
     }
     round = p.round;
-    answered = !!p.answered;
-    selectedIdx = typeof p.selectedIdx === "number" ? p.selectedIdx : -1;
-    typedAnswer = typeof p.typedAnswer === "string" ? p.typedAnswer : "";
+    restoreCurrentAnswer();
+    if (p.answered) {
+      var q = currentQ();
+      var rec = answerForQuestion(q);
+      if (rec && !q.input && selectedIdx < 0 && !rec.unknown) {
+        if (rec.correct) selectedIdx = q.correctIndex;
+        else if (typeof p.selectedIdx === "number") selectedIdx = p.selectedIdx;
+      }
+      if (q && q.input && !typedAnswer && typeof p.typedAnswer === "string") {
+        typedAnswer = p.typedAnswer;
+      }
+      if (!rec) {
+        answered = true;
+        selectedIdx = typeof p.selectedIdx === "number" ? p.selectedIdx : -1;
+        typedAnswer = typeof p.typedAnswer === "string" ? p.typedAnswer : "";
+      }
+    }
     screen = "quiz";
     render();
   }
@@ -951,6 +1136,7 @@
       diff: q.word.diff,
       correct: isCorrect,
       unknown: i === -1,
+      selectedIdx: i,
       chosen: opt ? opt.text : "",
       chosenRefId: opt && opt.refId ? opt.refId : null,
     });
@@ -987,6 +1173,7 @@
       diff: q.word.diff,
       correct: isCorrect,
       unknown: false,
+      selectedIdx: -1,
       input: val,
     });
     if (!isCorrect) round.wrongIds.push(q.word.id);
@@ -994,18 +1181,57 @@
     saveProgress();
     renderQuiz();
   }
+  function answerForQuestion(q) {
+    if (!round || !q) return null;
+    for (var k = round.answers.length - 1; k >= 0; k--) {
+      if (round.answers[k].wordId === q.word.id) return round.answers[k];
+    }
+    return null;
+  }
+  function restoreCurrentAnswer() {
+    var q = currentQ();
+    var rec = answerForQuestion(q);
+    if (!rec) {
+      answered = false;
+      selectedIdx = -1;
+      typedAnswer = "";
+      return;
+    }
+    answered = true;
+    if (q.input) {
+      selectedIdx = -1;
+      typedAnswer = rec.input || "";
+      return;
+    }
+    typedAnswer = "";
+    if (typeof rec.selectedIdx === "number") {
+      selectedIdx = rec.selectedIdx;
+    } else if (rec.unknown) {
+      selectedIdx = -1;
+    } else {
+      selectedIdx = -1;
+      (q.options || []).forEach(function (o, idx) {
+        if (o.text === rec.chosen) selectedIdx = idx;
+      });
+    }
+  }
   function nextQuestion() {
     if (!answered) return;
     if (round.idx < round.questions.length - 1) {
       round.idx += 1;
-      answered = false;
-      selectedIdx = -1;
-      typedAnswer = "";
+      restoreCurrentAnswer();
       saveProgress();
       render();
     } else {
       finishRound();
     }
+  }
+  function prevQuestion() {
+    if (!round || round.idx <= 0 || !answered) return;
+    round.idx -= 1;
+    restoreCurrentAnswer();
+    saveProgress();
+    render();
   }
   function finishRound() {
     round.endTs = Date.now();
@@ -1032,6 +1258,8 @@
       total: round.answers.length,
       correct: correct,
       scoreRate: scoreRate,
+      band: band.range,
+      bandRange: band.range,
       level: band.level,
       levelLabel: band.label,
       timeSec: timeSec,
@@ -1099,7 +1327,7 @@
                 ? " · 易混词专项"
                 : "") +
               "</div></div><span class=\"band-chip\">" +
-              esc(roundLevel(r)) +
+              esc(roundBand(r)) +
               "</span></div>"
             );
           })
@@ -1145,8 +1373,8 @@
       todo +
       '</div><div class="stat-label">待巩固错词</div></div>' +
       '<div class="stat-card"><div class="stat-num">' +
-      (last ? esc(roundLevel(last)) : "—") +
-      '</div><div class="stat-label">最近掌握度</div></div>' +
+      (last ? esc(roundBand(last)) : "—") +
+      '</div><div class="stat-label">最近参考分</div></div>' +
       '<div class="stat-card"><div class="stat-num">' +
       rounds.length +
       '</div><div class="stat-label">已完成轮次</div></div>' +
@@ -1182,7 +1410,7 @@
       targets[2] +
       " / 难词 " +
       targets[3] +
-      "）。普通轮次会优先安排到期复习词和未学新词；答错选择题会自动积累易混词对。<br>掌握度按题目难度加权计算，仅反映本词库内的词汇识别水平，不代表雅思考试成绩。" +
+      "）。普通轮次会优先安排到期复习词和未学新词；答错选择题会自动积累易混词对。<br>参考分按本词库加权正确率粗略换算，仅用于追踪个人变化，不代表雅思考试成绩。" +
       "</div>" +
       '<div class="section-title">学习数据</div>' +
       '<div class="btn-row">' +
@@ -1631,6 +1859,7 @@
   }
 
   function renderQuiz() {
+    stopAllAudio();
     var q = currentQ();
     var n = round.questions.length;
     var num = round.idx + 1;
@@ -1810,6 +2039,9 @@
       actionHtml =
         '<div class="quiz-bottom-spacer" aria-hidden="true"></div>' +
         '<div class="quiz-action-bar" id="quizActionBar"><div class="quiz-action-inner">' +
+        (round.idx > 0
+          ? '<button class="btn btn-secondary quiz-prev-btn" id="prevBtn">上一题</button>'
+          : "") +
         '<button class="btn btn-primary" id="nextBtn">' +
         (round.idx < n - 1 ? "下一题" : "查看成绩") +
         "</button></div></div>";
@@ -1882,6 +2114,8 @@
     }
     var nextBtn = $("#nextBtn");
     if (nextBtn) nextBtn.onclick = nextQuestion;
+    var prevBtn = $("#prevBtn");
+    if (prevBtn) prevBtn.onclick = prevQuestion;
     if (answered) {
       setTimeout(function () {
         var fb = document.getElementById("fb");
@@ -2021,7 +2255,7 @@
       html += "</article>";
     });
     html +=
-      '<div class="print-footer">掌握度按题目难度加权，仅反映词汇识别水平，不代表雅思考试成绩 · 建议按到期时间用“今日复习”巩固</div></div>';
+      '<div class="print-footer">参考分为基于本词库加权正确率的粗略换算，不代表雅思考试成绩 · 建议按到期时间用“今日复习”巩固</div></div>';
     area.innerHTML = html;
     document.body.classList.add("printing");
     var cleaned = false;
@@ -2046,7 +2280,9 @@
       r.correct +
       "/" +
       r.total +
-      "）\n词汇掌握度：" +
+      "）\n雅思词汇参考分（非官方）：" +
+      roundBand(r) +
+      "\n词汇掌握度：" +
       roundLevel(r) +
       "（" +
       roundLevelLabel(r) +
@@ -2058,7 +2294,7 @@
       (r.wrongIds.length ? "：" + r.wrongIds.map(function (id) {
         return BY_ID[id] ? BY_ID[id].word : "";
       }).filter(Boolean).join("、") : "") +
-      "\n（掌握度仅反映本词库内的词汇识别水平，不代表雅思考试成绩）"
+      "\n（参考分基于本词库加权正确率的粗略换算，仅用于追踪个人变化，不代表雅思考试成绩）"
     );
   }
 
@@ -2141,9 +2377,12 @@
         : "本轮完成") +
       "</div>" +
       '<div class="band-big">' +
+      esc(roundBand(r)) +
+      "</div>" +
+      '<div class="band-label">雅思词汇参考分（非官方）· 词汇掌握度：' +
       esc(roundLevel(r)) +
       "</div>" +
-      '<div class="band-label">词汇掌握度 · ' +
+      '<div class="band-sub">' +
       esc(roundLevelLabel(r)) +
       "</div>" +
       '<div class="result-stats">' +
@@ -2168,7 +2407,7 @@
           "</div>"
         : "") +
       "</div>" +
-      '<div class="note">加权正确率按题目难度计算；掌握度仅反映本词库内的词汇识别水平，不代表雅思考试成绩。</div>' +
+      '<div class="note">参考分按本词库加权正确率粗略换算，仅用于追踪个人变化，不代表雅思考试成绩。</div>' +
       "</div>" +
       '<div class="btn-stack" style="margin-top:14px">' +
       (r.wrongIds.length
@@ -2192,7 +2431,15 @@
     if (pw)
       pw.onclick = function () {
         printWrongList(r.wrongIds, {
-          meta: "本轮 " + r.correct + "/" + r.total + " · 掌握度 " + roundLevel(r),
+          meta:
+            "本轮 " +
+            r.correct +
+            "/" +
+            r.total +
+            " · 参考分 " +
+            roundBand(r) +
+            " · 掌握度 " +
+            roundLevel(r),
         });
       };
     var rw = $("#retryWrongBtn");
@@ -2360,7 +2607,7 @@
     var rounds = store.rounds.slice().reverse();
     var html =
       '<h1 class="home-title" style="font-size:22px;margin-top:0">历史成绩</h1>' +
-      '<p class="home-sub">最近 ' + rounds.length + " 轮的加权正确率与词汇掌握度（不代表雅思考试成绩）。</p>";
+      '<p class="home-sub">最近 ' + rounds.length + " 轮的加权正确率、词汇参考分（非官方）与掌握度。</p>";
     if (!rounds.length) {
       html += '<div class="empty">还没有记录。</div>';
       view.innerHTML = html;
@@ -2400,10 +2647,12 @@
           ? '<span class="pill">易混词专项</span>'
           : "") +
         '<span class="band-chip" style="margin-left:auto">' +
-        esc(roundLevel(r)) +
+        esc(roundBand(r)) +
         "</span></div>" +
         '<div class="recent-meta">' +
         fmtDate(r.ts) +
+        " · 掌握度 " +
+        esc(roundLevel(r)) +
         " · 用时 " +
         fmtDuration(r.timeSec) +
         " · 错词 " +
@@ -2490,13 +2739,15 @@
 
     ctx.fillStyle = "#78716c";
     ctx.font = "400 30px " + sans;
-    ctx.fillText("词汇掌握度", W / 2, 410);
+    ctx.fillText("雅思词汇参考分（非官方）", W / 2, 410);
     ctx.fillStyle = "#0f766e";
-    ctx.font = "750 190px " + sans;
-    ctx.fillText(roundLevel(r), W / 2, 606);
+    ctx.font = "750 140px " + sans;
+    ctx.fillText(roundBand(r), W / 2, 590);
     ctx.fillStyle = "#57534e";
-    ctx.font = "400 34px " + sans;
-    ctx.fillText(roundLevelLabel(r), W / 2, 670);
+    ctx.font = "400 32px " + sans;
+    ctx.fillText("词汇掌握度：" + roundLevel(r), W / 2, 656);
+    ctx.font = "400 26px " + sans;
+    ctx.fillText(roundLevelLabel(r), W / 2, 700);
 
     var stats = [
       { v: Math.round(r.scoreRate * 100) + "%", l: "加权正确率" },
@@ -2565,8 +2816,8 @@
     ctx.stroke();
     ctx.fillStyle = "#a8a29e";
     ctx.font = "400 25px " + sans;
-    ctx.fillText("掌握度按题目难度加权，仅反映词汇识别水平", W / 2, H - 150);
-    ctx.fillText("不代表雅思考试成绩", W / 2, H - 110);
+    ctx.fillText("参考分按本词库加权正确率粗略换算", W / 2, H - 150);
+    ctx.fillText("仅用于追踪变化，不代表雅思考试成绩", W / 2, H - 110);
     return c;
   }
   var shareBusy = false;

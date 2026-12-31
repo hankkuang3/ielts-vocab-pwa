@@ -1,10 +1,12 @@
-const CACHE = "ielts-vocab-v6";
+const CACHE = "ielts-vocab-v7";
+const AUDIO_CACHE = "ielts-audio-v1";
 const ASSETS = [
   "./",
   "./index.html",
   "./css/style.css",
   "./js/app.js",
   "./data/words.js",
+  "./data/audio.js",
   "./data/topics.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
@@ -27,7 +29,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE)
+            .filter((k) => k !== CACHE && k !== AUDIO_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -43,7 +45,12 @@ self.addEventListener("fetch", (event) => {
         .then((res) => {
           if (res && res.status === 200 && res.type === "basic") {
             const copy = res.clone();
-            caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+            const isAudio = /\/audio\/(uk|us)\/\d+\.m4a$/.test(
+              new URL(event.request.url).pathname
+            );
+            caches
+              .open(isAudio ? AUDIO_CACHE : CACHE)
+              .then((cache) => cache.put(event.request, copy));
           }
           return res;
         })
