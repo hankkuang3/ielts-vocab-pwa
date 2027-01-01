@@ -398,7 +398,7 @@
       srs: {},
       confusions: {},
       progress: null,
-      settings: { roundSize: 20 },
+      settings: { roundSize: 20, examMode: false },
     };
   }
   function normalizeStore(d) {
@@ -419,7 +419,10 @@
         ? d.progress
         : null;
     var rs = d.settings && +d.settings.roundSize;
-    out.settings = { roundSize: ROUND_SIZES.indexOf(rs) !== -1 ? rs : 20 };
+    out.settings = {
+      roundSize: ROUND_SIZES.indexOf(rs) !== -1 ? rs : 20,
+      examMode: !!(d.settings && d.settings.examMode),
+    };
     return out;
   }
   function migrateLegacy(d) {
@@ -654,29 +657,45 @@
   }
 
   /* ---------------- question building ---------------- */
-  function typePlan(n) {
-    var plan = [];
-    TYPE_ORDER.forEach(function (t) {
-      plan.push(Math.round(n * TYPE_META[t].ratio));
+  var RATIOS_CASUAL = { e2c: 0.34, c2e: 0.22, cloze: 0.16, syn: 0.14, colloc: 0.14 };
+  var RATIOS_EXAM = {
+    e2c: 0.3,
+    c2e: 0.18,
+    cloze: 0.14,
+    syn: 0.12,
+    colloc: 0.12,
+    spell: 0.08,
+    listen: 0.06,
+  };
+  function typePlan(n, includeSpelling) {
+    var ratios = includeSpelling ? RATIOS_EXAM : RATIOS_CASUAL;
+    var order = TYPE_ORDER.filter(function (t) {
+      return (ratios[t] || 0) > 0;
     });
-    while (plan.reduce(function (s, x) {
+    var raw = order.map(function (t, i) {
+      var v = n * ratios[t];
+      return { index: i, base: Math.floor(v), rem: v - Math.floor(v) };
+    });
+    var plan = raw.map(function (x) {
+      return x.base;
+    });
+    var sum = plan.reduce(function (s, x) {
       return s + x;
-    }, 0) < n) {
-      plan[0] += 1;
-    }
-    while (plan.reduce(function (s, x) {
-      return s + x;
-    }, 0) > n) {
-      for (var i = plan.length - 1; i >= 0; i--) {
-        if (plan[i] > 0) {
-          plan[i] -= 1;
-          break;
+    }, 0);
+    raw
+      .slice()
+      .sort(function (a, b) {
+        return b.rem - a.rem;
+      })
+      .forEach(function (x) {
+        if (sum < n) {
+          plan[x.index] += 1;
+          sum += 1;
         }
-      }
-    }
+      });
     var out = [];
     plan.forEach(function (cnt, i) {
-      for (var k = 0; k < cnt; k++) out.push(TYPE_ORDER[i]);
+      for (var k = 0; k < cnt; k++) out.push(order[i]);
     });
     return shuffle(out);
   }
@@ -1038,8 +1057,12 @@
     saveProgress();
     render();
   }
-  function beginRound(mode, words) {
-    var types = typePlan(words.length);
+  function isExamMode() {
+    return !!(store.settings && store.settings.examMode);
+  }
+  function beginRound(mode, words, typesOverride) {
+    var includeSpell = mode === "spelling" ? true : isExamMode();
+    var types = typesOverride || typePlan(words.length, includeSpell);
     var questions = assignQuestions(words, types);
     beginQuestions(mode, questions);
   }
@@ -1081,6 +1104,20 @@
       return;
     }
     beginRound(mode, words);
+  }
+  function startSpellingRound() {
+    if (store.progress && !confirm("开始新一轮会覆盖上次未完成的练习，确定吗？")) return;
+    var size = currentRoundSize();
+    var words = pickWords("normal", size);
+    if (!words.length) {
+      toast("暂时没有可练习的词");
+      return;
+    }
+    var types = [];
+    for (var i = 0; i < words.length; i++) {
+      types.push(i % 2 === 0 ? "spell" : "listen");
+    }
+    beginRound("spelling", words, shuffle(types));
   }
   function startConfusionRound() {
     if (store.progress && !confirm("开始新一轮会覆盖上次未完成的练习，确定吗？")) return;
@@ -1325,6 +1362,8 @@
                 ? " · 今日复习"
                 : r.mode === "confuse"
                 ? " · 易混词专项"
+                : r.mode === "spelling"
+                ? " · 拼写专项"
                 : "") +
               "</div></div><span class=\"band-chip\">" +
               esc(roundBand(r)) +
@@ -1348,6 +1387,16 @@
         );
       }).join("") +
       "</div></div>";
+    var examMode = isExamMode();
+    var modeSelector =
+      '<div class="round-size-row"><span class="round-size-label">练习模式</span><div class="seg" id="modeSeg">' +
+      '<button class="seg-btn' +
+      (!examMode ? " active" : "") +
+      '" data-exam="0">休闲刷词</button>' +
+      '<button class="seg-btn' +
+      (examMode ? " active" : "") +
+      '" data-exam="1">备考模式</button>' +
+      "</div></div>";
     var resumeHtml =
       progress && progress.round
         ? '<button class="btn btn-secondary" id="resumeBtn">继续上次练习（已答 ' +
@@ -1358,7 +1407,7 @@
         : "";
     view.innerHTML =
       '<h1 class="home-title">雅思高频词 · 每日词汇训练</h1>' +
-      '<p class="home-sub">间隔复习 + 4 种题型混合练习，答完即看解析与掌握度。</p>' +
+      '<p class="home-sub">间隔复习 + 选择题为主，休闲刷词 / 备考模式随时切换，答完即看解析与掌握度。</p>' +
       '<div class="stat-grid">' +
       '<div class="stat-card"><div class="stat-num">' +
       due +
@@ -1380,6 +1429,7 @@
       '</div><div class="stat-label">已完成轮次</div></div>' +
       "</div>" +
       roundSelector +
+      modeSelector +
       '<div class="btn-stack">' +
       resumeHtml +
       '<button class="btn btn-primary" id="startBtn">开始 ' + size + " 题</button>" +
@@ -1394,6 +1444,7 @@
           Math.min(confusions.length, size) +
           " 组）</button>"
         : "") +
+      '<button class="btn btn-secondary" id="spellingBtn">拼写专项（默写 / 听写）</button>' +
       (TOPICS.length
         ? '<button class="btn btn-secondary" id="topicsBtn">话题词伙（' + TOPICS.length + " 个话题）</button>"
         : "") +
@@ -1410,7 +1461,7 @@
       targets[2] +
       " / 难词 " +
       targets[3] +
-      "）。普通轮次会优先安排到期复习词和未学新词；答错选择题会自动积累易混词对。<br>参考分按本词库加权正确率粗略换算，仅用于追踪个人变化，不代表雅思考试成绩。" +
+      "）。普通轮次会优先安排到期复习词和未学新词；答错选择题会自动积累易混词对。<br>休闲刷词只含选择题；备考模式加入看义拼写与听音拼写，也可随时进入「拼写专项」单独练。<br>参考分按本词库加权正确率粗略换算，仅用于追踪个人变化，不代表雅思考试成绩。" +
       "</div>" +
       '<div class="section-title">学习数据</div>' +
       '<div class="btn-row">' +
@@ -1437,17 +1488,26 @@
       };
     var confuseBtn = $("#confuseBtn");
     if (confuseBtn) confuseBtn.onclick = startConfusionRound;
+    var spellingBtn = $("#spellingBtn");
+    if (spellingBtn) spellingBtn.onclick = startSpellingRound;
     var topicsBtn = $("#topicsBtn");
     if (topicsBtn)
       topicsBtn.onclick = function () {
         screen = "topics";
         render();
       };
-    view.querySelectorAll(".seg-btn").forEach(function (b) {
+    view.querySelectorAll("[data-size]").forEach(function (b) {
       b.onclick = function () {
         var s = parseInt(b.getAttribute("data-size"), 10);
         if (ROUND_SIZES.indexOf(s) === -1) return;
         store.settings.roundSize = s;
+        saveStore();
+        render();
+      };
+    });
+    view.querySelectorAll("[data-exam]").forEach(function (b) {
+      b.onclick = function () {
+        store.settings.examMode = b.getAttribute("data-exam") === "1";
         saveStore();
         render();
       };
@@ -2272,6 +2332,260 @@
     }, 80);
   }
 
+  function isTouchDevice() {
+    return (
+      (navigator.maxTouchPoints || 0) > 0 &&
+      window.matchMedia &&
+      window.matchMedia("(pointer: coarse)").matches
+    );
+  }
+  function fitLine(ctx, text, maxWidth) {
+    var s = String(text == null ? "" : text);
+    if (ctx.measureText(s).width <= maxWidth) return s;
+    var lo = 0;
+    var hi = s.length;
+    while (lo < hi) {
+      var mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(s.slice(0, mid) + "…").width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return s.slice(0, lo) + "…";
+  }
+  function wrapLines(ctx, text, maxWidth, maxLines) {
+    var s = String(text == null ? "" : text);
+    var lines = [];
+    var line = "";
+    for (var i = 0; i < s.length; i++) {
+      var t = line + s[i];
+      if (ctx.measureText(t).width > maxWidth && line) {
+        lines.push(line);
+        line = s[i];
+        if (lines.length >= maxLines) return lines;
+      } else {
+        line = t;
+      }
+    }
+    if (line) lines.push(line);
+    return lines.slice(0, maxLines);
+  }
+  function buildWrongListCanvases(ids, opts) {
+    opts = opts || {};
+    var words = [];
+    ids.forEach(function (id) {
+      if (BY_ID[id]) words.push(BY_ID[id]);
+    });
+    if (!words.length) return [];
+    var W = 1080;
+    var PAD = 64;
+    var TOP = 64;
+    var HEADER = 180;
+    var BLOCK = 296;
+    var FOOTER = 90;
+    var PER_PAGE = 10;
+    var sans = '-apple-system, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif';
+    var serif = 'Georgia, "Times New Roman", serif';
+    var d = new Date();
+    var pad = function (n) {
+      return (n < 10 ? "0" : "") + n;
+    };
+    var dateStr = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+    var totalPages = Math.ceil(words.length / PER_PAGE);
+    var canvases = [];
+    for (var start = 0, pi = 0; start < words.length; start += PER_PAGE, pi++) {
+      var pageWords = words.slice(start, start + PER_PAGE);
+      var H = TOP + HEADER + pageWords.length * BLOCK + FOOTER;
+      var c = document.createElement("canvas");
+      c.width = W;
+      c.height = H;
+      var ctx = c.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#0f766e";
+      ctx.fillRect(PAD, TOP, 80, 8);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillStyle = "#0f766e";
+      ctx.font = "600 34px " + sans;
+      ctx.fillText("雅思高频词 · 错词表", PAD, TOP + 66);
+      ctx.fillStyle = "#57534e";
+      ctx.font = "400 23px " + sans;
+      var metaLine =
+        dateStr +
+        (opts.meta ? " · " + opts.meta : "") +
+        " · 共 " +
+        words.length +
+        " 词" +
+        (totalPages > 1 ? " · 第 " + (pi + 1) + "/" + totalPages + " 页" : "");
+      ctx.fillText(fitLine(ctx, metaLine, W - PAD * 2), PAD, TOP + 108);
+      ctx.strokeStyle = "#eeedec";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(PAD, TOP + HEADER - 18);
+      ctx.lineTo(W - PAD, TOP + HEADER - 18);
+      ctx.stroke();
+      var y = TOP + HEADER;
+      var x = PAD + 54;
+      pageWords.forEach(function (w, i) {
+        var gi = start + i + 1;
+        var senses = getSenses(w);
+        var p0 = senses[0] || {};
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#a8a29e";
+        ctx.font = "400 22px " + sans;
+        ctx.fillText(gi + ".", PAD, y + 46);
+        ctx.fillStyle = "#1c1917";
+        ctx.font = "700 38px " + serif;
+        ctx.fillText(w.word, x, y + 46);
+        var ww = ctx.measureText(w.word).width;
+        var pos = p0.pos || w.pos;
+        if (pos) {
+          ctx.fillStyle = "#57534e";
+          ctx.font = "400 22px " + sans;
+          ctx.fillText(fitLine(ctx, pos, W - PAD - x - ww - 14), x + ww + 14, y + 44);
+        }
+        var ph = [];
+        if (w.uk) ph.push("英 /" + w.uk + "/");
+        if (w.us) ph.push("美 /" + w.us + "/");
+        ctx.fillStyle = "#78716c";
+        ctx.font = "400 21px " + sans;
+        ctx.fillText(fitLine(ctx, ph.join("   "), W - PAD - x), x, y + 80);
+        ctx.fillStyle = "#1c1917";
+        ctx.font = "500 27px " + sans;
+        ctx.fillText(fitLine(ctx, p0.cn || w.cn || "", W - PAD - x), x, y + 118);
+        var ex = getExamples(w)[0];
+        if (ex) {
+          ctx.fillStyle = "#44403c";
+          ctx.font = "400 24px " + serif;
+          var lines = wrapLines(ctx, ex.en, W - PAD - x, 2);
+          lines.forEach(function (ln, li) {
+            ctx.fillText(ln, x, y + 156 + li * 29);
+          });
+          ctx.fillStyle = "#78716c";
+          ctx.font = "400 21px " + sans;
+          ctx.fillText(
+            fitLine(ctx, ex.cn, W - PAD - x),
+            x,
+            y + 156 + Math.max(1, lines.length) * 29 + 4
+          );
+        }
+        var metaParts = [];
+        if (w.syn && w.syn.length) {
+          metaParts.push("同义替换：" + w.syn.slice(0, 3).join(", "));
+        }
+        if (w.phrase) metaParts.push("搭配：" + w.phrase);
+        if (metaParts.length) {
+          ctx.fillStyle = "#78716c";
+          ctx.font = "400 20px " + sans;
+          ctx.fillText(fitLine(ctx, metaParts.join("  ·  "), W - PAD - x), x, y + 258);
+        }
+        if (i < pageWords.length - 1) {
+          ctx.strokeStyle = "#eeedec";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(PAD, y + BLOCK - 8);
+          ctx.lineTo(W - PAD, y + BLOCK - 8);
+          ctx.stroke();
+        }
+        y += BLOCK;
+      });
+      ctx.strokeStyle = "#eeedec";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(PAD, H - FOOTER);
+      ctx.lineTo(W - PAD, H - FOOTER);
+      ctx.stroke();
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#a8a29e";
+      ctx.font = "400 22px " + sans;
+      ctx.fillText("参考分为基于本词库加权正确率的粗略换算，不代表雅思考试成绩", W / 2, H - 42);
+      canvases.push(c);
+    }
+    return canvases;
+  }
+  function canvasToBlob(canvas) {
+    return new Promise(function (resolve, reject) {
+      if (canvas.toBlob) {
+        canvas.toBlob(function (blob) {
+          if (blob) resolve(blob);
+          else reject(new Error("toBlob failed"));
+        }, "image/png");
+      } else {
+        reject(new Error("canvas unsupported"));
+      }
+    });
+  }
+  function downloadBlobs(blobs, baseName) {
+    blobs.forEach(function (blob, i) {
+      setTimeout(function () {
+        var fileName = baseName + (blobs.length > 1 ? "-" + (i + 1) : "") + ".png";
+        downloadBlob(
+          blob,
+          fileName,
+          i === blobs.length - 1
+            ? "已保存" + (blobs.length > 1 ? " " + blobs.length + " 张错词图片" : "错词图片")
+            : ""
+        );
+      }, i * 350);
+    });
+  }
+  function exportWrongListImage(ids, opts) {
+    var canvases = buildWrongListCanvases(ids, opts);
+    if (!canvases.length) {
+      toast("没有可导出的错词");
+      return;
+    }
+    toast("正在生成错词图片…");
+    Promise.all(canvases.map(canvasToBlob))
+      .then(function (blobs) {
+        var d = new Date();
+        var pad = function (n) {
+          return (n < 10 ? "0" : "") + n;
+        };
+        var baseName =
+          "ielts-wrong-" +
+          d.getFullYear() +
+          "-" +
+          pad(d.getMonth() + 1) +
+          "-" +
+          pad(d.getDate());
+        var files = [];
+        try {
+          files = blobs.map(function (blob, i) {
+            return new File(
+              [blob],
+              baseName + (blobs.length > 1 ? "-" + (i + 1) : "") + ".png",
+              { type: "image/png" }
+            );
+          });
+        } catch (e) {
+          files = [];
+        }
+        var canShare =
+          isTouchDevice() &&
+          files.length &&
+          navigator.canShare &&
+          navigator.canShare({ files: files });
+        if (canShare) {
+          navigator
+            .share({ files: files, title: "雅思高频词错词表" })
+            .then(
+              function () {
+                toast("错词图片已分享");
+              },
+              function (err) {
+                if (err && err.name === "AbortError") return;
+                downloadBlobs(blobs, baseName);
+              }
+            );
+        } else {
+          downloadBlobs(blobs, baseName);
+        }
+      })
+      .catch(function () {
+        toast("生成错词图片失败，可改用复制文字");
+      });
+  }
+
   function resultCopyText(r) {
     return (
       "雅思高频词 · 练习结果\n正确率 " +
@@ -2359,8 +2673,11 @@
         "</div>" +
         '<div class="btn-row" style="margin-top:12px">' +
         '<button class="btn btn-secondary" id="copyWrongBtn">复制文字</button>' +
-        '<button class="btn btn-primary" id="pdfWrongBtn">导出 PDF</button>' +
-        "</div>";
+        '<button class="btn btn-primary" id="imgWrongBtn">保存错词图片</button>' +
+        "</div>" +
+        (isTouchDevice()
+          ? ""
+          : '<button class="btn btn-secondary" id="pdfWrongBtn" style="margin-top:10px">导出错词 PDF</button>');
     } else {
       wrongHtml = '<div class="empty">全对，本轮没有错词</div>';
     }
@@ -2374,6 +2691,8 @@
         ? "今日复习完成"
         : r.mode === "confuse"
         ? "易混词专项完成"
+        : r.mode === "spelling"
+        ? "拼写专项完成"
         : "本轮完成") +
       "</div>" +
       '<div class="band-big">' +
@@ -2426,6 +2745,21 @@
     if (cw)
       cw.onclick = function () {
         copyText(wrongListText(r.wrongIds), "错词表已复制");
+      };
+    var iw = $("#imgWrongBtn");
+    if (iw)
+      iw.onclick = function () {
+        exportWrongListImage(r.wrongIds, {
+          meta:
+            "本轮 " +
+            r.correct +
+            "/" +
+            r.total +
+            " · 参考分 " +
+            roundBand(r) +
+            " · 掌握度 " +
+            roundLevel(r),
+        });
       };
     var pw = $("#pdfWrongBtn");
     if (pw)
@@ -2487,7 +2821,12 @@
       (todo
         ? '<button class="btn btn-primary" id="wbDrill">只练待巩固错词（' + Math.min(todo, size) + " 词）</button>"
         : "") +
-      '<button class="btn btn-secondary" id="wbPdf">导出错词本 PDF</button>' +
+      '<button class="btn ' +
+      (todo ? "btn-secondary" : "btn-primary") +
+      '" id="wbImg">保存错词图片</button>' +
+      (isTouchDevice()
+        ? ""
+        : '<button class="btn btn-secondary" id="wbPdf">导出错词本 PDF</button>') +
       '<button class="btn btn-ghost" id="wbClear">清空错词本</button>' +
       "</div>";
     list.forEach(function (x) {
@@ -2532,15 +2871,18 @@
     if (drill) drill.onclick = function () {
       startRound("wrong");
     };
+    var wbIds = list.map(function (x) {
+      return x.word.id;
+    });
+    var wbImg = $("#wbImg");
+    if (wbImg)
+      wbImg.onclick = function () {
+        exportWrongListImage(wbIds, { meta: "错词本 · 待巩固 " + todo + " 词" });
+      };
     var wbPdf = $("#wbPdf");
     if (wbPdf)
       wbPdf.onclick = function () {
-        printWrongList(
-          list.map(function (x) {
-            return x.word.id;
-          }),
-          { meta: "错词本 · 待巩固 " + todo + " 词" }
-        );
+        printWrongList(wbIds, { meta: "错词本 · 待巩固 " + todo + " 词" });
       };
     $("#wbClear").onclick = function () {
       if (!confirm("确定清空错词本吗？历史成绩不受影响。")) return;
@@ -2645,6 +2987,8 @@
           ? '<span class="pill">今日复习</span>'
           : r.mode === "confuse"
           ? '<span class="pill">易混词专项</span>'
+          : r.mode === "spelling"
+          ? '<span class="pill">拼写专项</span>'
           : "") +
         '<span class="band-chip" style="margin-left:auto">' +
         esc(roundBand(r)) +
@@ -2883,7 +3227,7 @@
     setTimeout(function () {
       URL.revokeObjectURL(url);
     }, 4000);
-    toast(okMsg || "已保存");
+    if (okMsg) toast(okMsg);
   }
 
   /* ---------------- global events ---------------- */

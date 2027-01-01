@@ -1,4 +1,4 @@
-const CACHE = "ielts-vocab-v7";
+const CACHE = "ielts-vocab-v8";
 const AUDIO_CACHE = "ielts-audio-v1";
 const ASSETS = [
   "./",
